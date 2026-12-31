@@ -1,0 +1,79 @@
+# winserver-standin.yml — HARNESS SELF-TEST STAND-IN, NOT A PRODUCT TOPOLOGY.
+#
+# A Linux container server with a REAL data plane (cap_add NET_ADMIN +
+# /dev/net/tun) standing in for the native Windows host server so the
+# container-side assertions (deploy/winserver_assert.sh, MODE=mesh / the dual
+# profile's W8) can be validated WITHOUT elevation. It validates the HARNESS,
+# not the Windows server — the Windows server's own record is
+# docs/manual/windows-server-test.md G3-G6.
+#
+#   docker compose -f deploy/winserver-standin.yml up -d          # after
+#   docker compose -f deploy/m2-direct.yml stop                   # host 9443
+#   docker exec flock-winserver-standin flock-server --config /etc/flock/server.toml init-cluster
+#   MODE=mesh WINSERVER_ADMIN="docker exec -i flock-winserver-standin flock-server --config /etc/flock/server.toml" \
+#     bash deploy/winserver_assert.sh
+#
+# It mirrors the Windows host shape: published on host port 9443 (the clients
+# and the dual-profile serverpeer dial it through host.docker.internal, never
+# container-to-container), admin 127.0.0.1:9444 (container-internal loopback,
+# driven by docker exec), Web UI 9800 (loopback face + 100.64.0.1 VIP face;
+# the host loopback face is reached through the in-container nc relay on 9801,
+# mirroring the Windows 127.0.0.1 bind), raft fabric published on host 9500
+# for the dual profile (winserver-peer.toml dials 1=host.docker.internal:9500).
+# Dual phase (stand-in = node 1): enroll node-0.bundle, add the [sync] section
+# to .tmp/winserver-standin/server.toml (raft_peers = ["2=127.0.0.1:9501"] —
+# the serverpeer's fabric is published on host 9501, NOT 9500, because this
+# node owns 9500 on the host), restart, then cluster-bootstrap (the same order
+# as the Windows G5 flow in docs/manual/windows-server-test.md §4).
+#
+# Image: the prebuilt flock/server:e2e-a (Dockerfile.server + multi-primary —
+# the same build tier as the staged Windows exe); no working-tree rebuild.
+
+name: flock-winserver-standin
+
+services:
+  standin:
+    image: flock/server:e2e-a
+    container_name: flock-winserver-standin
+    cap_add: [NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.conf.all.rp_filter: "1"
+      net.ipv4.conf.default.rp_filter: "1"
+      net.ipv4.conf.all.send_redirects: "0"
+      net.ipv4.conf.default.send_redirects: "0"
+    ports:
+      - "9443:9443"             # client access endpoint (host.docker.internal:9443)
+      - "9500:9500"             # raft fabric (the dual peer dials host.docker.internal:9500)
+      - "127.0.0.1:9800:9801"   # host-loopback Web UI face via the in-container relay (-> 127.0.0.1:9800)
+    volumes:
+      # Host-written server.toml (single form; the dual phase adds [sync]
+      # host-side + restart — the same edit-restart flow as the Windows server).
+      - ../.tmp/winserver-standin/server.toml:/etc/flock/server.toml:ro
+      - ../.tmp/winserver-standin/relay.pl:/relay.pl:ro
+      - ../.tmp/winserver-standin/state:/var/lib/flock
+      - ../.tmp/winserver-mat:/mat:ro   # dual phase: node-0.bundle + root.seed
+    # PID1 = server; a concurrent forking perl relay (one-shot nc + fifo
+    # proved unable to survive Docker Desktop's published-port probe churn:
+    # its single accept served/died repeatedly and left nc -l stuck on a
+    # zombie connection with a full backlog) serves host-published 9801 into
+    # the Web UI's 127.0.0.1:9800 bind for the W5 host face.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        # $$ = a literal $ for docker compose (it interpolates single $).
+        # Single-form init-cluster mirrors windows-server-setup.ps1 step 3:
+        # it must run before the server opens the store (redb file lock).
+        # The dual phase skips it (the store exists; node-0.bundle is
+        # enrolled over it, exactly the Windows G5 order).
+        if [ ! -f /var/lib/flock/netstate.redb ]; then
+          flock-server --config /etc/flock/server.toml init-cluster
+        fi
+        perl /relay.pl &
+        RELAY=$$!
+        flock-server --config /etc/flock/server.toml &
+        SRV=$$!
+        wait "$$SRV"
+        kill "$$RELAY" 2>/dev/null
+    restart: unless-stopped

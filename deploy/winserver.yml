@@ -1,0 +1,140 @@
+# winserver.yml — Windows-server live-test clients (docs/design.md §7-M9;
+# the container side of the G3/G5 acceptance in docs/manual/windows-server-test.md).
+#
+#   docker compose -f deploy/winserver.yml up -d --build
+#   bash deploy/winserver_assert.sh            # mesh assertions (service form)
+#
+# Default profile: two Linux container clients (the Dockerfile.client image and
+# the client-entrypoint.sh conventions of e2e.yml/m7.yml) dialing the **native
+# Windows server** on the host through host.docker.internal. The Windows server
+# itself is never containerized (wintun needs the real host) — its service is
+# installed by deploy/windows-server-setup.ps1 / winserver_assert.ps1 -Phase
+# install, and the host-side admin CLI (device-add/invite/revoke/stats) is
+# driven by deploy/winserver_assert.sh through $FLOCK_WIN_EXE.
+#
+# dual profile (G5, 2-voter Raft): a Linux container server-peer (node 2)
+# pairs with the Windows host server (node 1):
+#   docker compose -p flock-winserver-dual -f deploy/winserver.yml --profile dual up -d --build
+# Bootstrap order (host side, documented in docs/manual/windows-server-test.md):
+#   operator init-cluster --voters 2 (materials into ../.tmp/winserver-mat)
+#   → Windows host: enroll node-0.bundle + [sync] raft section + cluster-bootstrap
+#   → container peer: enroll node-1.bundle (winserver_assert.sh dual phase).
+# Raft fabric: the Windows node owns host port 9500 (it binds 0.0.0.0:9500;
+# the container peer dials it through host.docker.internal:9500); the peer's
+# own fabric is published on host 9501, loopback only (see the serverpeer
+# ports), so the Windows node's raft_peers dials "2=127.0.0.1:9501".
+
+name: flock-winserver
+
+x-winserver-client: &winclient
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile.client
+  image: flock/client:winserver
+  cap_add: [NET_ADMIN]
+  devices:
+    - /dev/net/tun:/dev/net/tun
+  sysctls:
+    net.ipv4.conf.all.rp_filter: "1"
+    net.ipv4.conf.default.rp_filter: "1"
+  restart: unless-stopped
+
+services:
+  client-1:
+    <<: *winclient
+    hostname: client-1
+    # Service daemon form (the m7 convention): IPC + login keepalive — the
+    # `peers` roster assertions ride the control IPC.
+    command: ["--config", "/etc/flock/client.toml", "service"]
+    volumes:
+      # Host-written runtime config (deploy/winserver_assert.sh points it at
+      # the Windows server; FLOCK_WIN_ENDPOINT selects service 9443 or the
+      # non-elevated smoke 19443).
+      - ../.tmp/winserver-run/client-1.toml:/etc/flock/client.toml:ro
+      - client-1-state:/var/lib/flock
+    # winnet: the dual profile's serverpeer lives here; without it
+    # "serverpeer:9443" (the W8 any-endpoint re-pin) cannot resolve from a
+    # client. Harmless in the mesh-only form (a second, otherwise-empty net).
+    networks: [winnet]
+
+  client-2:
+    <<: *winclient
+    hostname: client-2
+    command: ["--config", "/etc/flock/client.toml", "service"]
+    volumes:
+      - ../.tmp/winserver-run/client-2.toml:/etc/flock/client.toml:ro
+      - client-2-state:/var/lib/flock
+    networks: [winnet]
+
+  # G5 dual profile: the Linux container server-peer (node 2; multi-primary
+  # build, Direct form, own state volume).
+  serverpeer:
+    profiles: [dual]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+      additional_contexts:
+        frpbin: ../.tmp/frp_0.71.1_linux_amd64
+      args:
+        server_features: multi-primary
+        server_conf: winserver-peer.toml
+    image: flock/server:winserver-peer
+    cap_add: [NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.conf.all.rp_filter: "1"
+      net.ipv4.conf.default.rp_filter: "1"
+      net.ipv4.conf.all.send_redirects: "0"
+      net.ipv4.conf.default.send_redirects: "0"
+    volumes:
+      - ../.tmp/winserver-mat:/mat
+      - serverpeer-state:/var/lib/flock
+    ports:
+      # Raft fabric published on HOST 9501 (loopback only — the only dialer is
+      # node 1 on the host): host port 9500 is owned by node 1 itself (the
+      # Windows server binds 0.0.0.0:9500; the harness stand-in publishes
+      # 9500:9500), so the old "9500:9500" publish was a guaranteed host port
+      # conflict — node 1's raft_peers must dial "2=127.0.0.1:9501".
+      - "127.0.0.1:9501:9500"
+    networks: [winnet]
+    restart: unless-stopped
+
+  # One-shot ops container (dual profile): init-cluster --voters 2 into the
+  # bind-mounted material dir (idempotent — skipped when root.seed exists).
+  # node-0.bundle goes to the Windows host (host-side enroll), node-1.bundle
+  # to this peer (in-container enroll, driven by winserver_assert.sh).
+  operator:
+    profiles: [dual]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+      additional_contexts:
+        frpbin: ../.tmp/frp_0.71.1_linux_amd64
+      args:
+        server_features: multi-primary
+        server_conf: winserver-peer.toml
+    image: flock/server:winserver-peer
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -f /mat/root.seed ]; then
+          echo "operator: cluster material already present (skip init-cluster)"
+        else
+          flock-server --config /etc/flock/server.toml init-cluster --voters 2 --out /mat \
+            --endpoints "host.docker.internal:9443,serverpeer:9443"
+        fi
+    volumes:
+      - ../.tmp/winserver-mat:/mat
+    networks: [winnet]
+    restart: "no"
+
+networks:
+  winnet:
+    name: flock-winserver-net
+
+volumes:
+  client-1-state: {}
+  client-2-state: {}
+  serverpeer-state: {}

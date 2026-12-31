@@ -1,0 +1,24 @@
+# winserver-peer.toml — the Linux container server-peer (node 2) of the G5
+# dual-server topology: pairs with the native Windows host server (node 1,
+# deploy/windows-server-setup.ps1 config) as a 2-voter Raft cluster.
+# Container-network-view endpoints: clients inside the compose network dial
+# serverpeer:9443; the raft fabric dials the Windows node through
+# host.docker.internal:9500 (the Windows node owns that host port) and is
+# itself published on host 127.0.0.1:9501 (winserver.yml) - the Windows
+# node's raft_peers dials "2=127.0.0.1:9501".
+
+state_dir = "/var/lib/flock"
+bind = "0.0.0.0:9443"
+admin_bind = "127.0.0.1:9444"
+advertise_endpoint = "serverpeer:9443"
+tun_name = "tun0"
+vip = "100.64.0.2"
+
+[sync]
+mode = "raft"
+raft_bind = "0.0.0.0:9500"
+raft_peers = ["1=host.docker.internal:9500"]
+
+[webui]
+enabled = true
+port = 9800

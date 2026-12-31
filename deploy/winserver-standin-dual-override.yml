@@ -1,0 +1,17 @@
+# winserver-standin-dual-override.yml — HARNESS SELF-TEST ONLY (used together
+# with deploy/winserver.yml for the stand-in dual/W8 phase):
+#
+#   docker compose -p flock-winserver-dual -f deploy/winserver.yml \
+#     -f deploy/winserver-standin-dual-override.yml --profile dual up -d
+#
+# Why: the native Windows node 1 dials node 2's raft fabric at 127.0.0.1:9501
+# (winserver.yml's loopback publish — host-local, safe). The stand-in runs in
+# a CONTAINER and cannot dial the host loopback bind; its faithful equivalent
+# of the Windows host loopback is host.docker.internal, which requires this
+# all-interface publish. The real Windows topology does not use this file and
+# keeps winserver.yml's 127.0.0.1:9501 unchanged. The stand-in's server.toml
+# carries raft_peers = ["2=host.docker.internal:9501"] for this phase.
+services:
+  serverpeer:
+    ports: !override
+      - "9501:9500"
