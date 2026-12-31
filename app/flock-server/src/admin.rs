@@ -171,6 +171,13 @@ async fn handle_conn(core: &ServerCore, io: &mut TcpStream) -> std::io::Result<(
     send_msg(io, &resp).await
 }
 
+/// `device-add` admission check: the Ed25519 public key must decode.
+fn check_device_ed25519(ed25519: &[u8; 32]) -> Result<(), String> {
+    flock_protocol::ed25519_dalek::VerifyingKey::from_bytes(ed25519)
+        .map(|_| ())
+        .map_err(|_| "device-ed is not a valid Ed25519 public key".to_string())
+}
+
 async fn dispatch(core: &ServerCore, req: AdminRequest) -> AdminResponse {
     let net = &core.net;
     match req {
@@ -210,17 +217,23 @@ async fn dispatch(core: &ServerCore, req: AdminRequest) -> AdminResponse {
             }
         }
         AdminRequest::DeviceAdd { username, device } => {
+            // Validate the key up front: a malformed Ed25519 public key
+            // (about half of all random 32-byte strings) would otherwise be
+            // accepted into the registry and only fail at the first
+            // handshake — and parsing it in the answer used to panic the
+            // handler, which the CLI only sees as an "early eof".
+            if let Err(msg) = check_device_ed25519(&device.ed25519) {
+                return AdminResponse::Err { msg };
+            }
             match net
                 .register_device(&username, device.x25519, device.ed25519, &device.hostname)
                 .await
             {
                 Ok(row) => AdminResponse::DeviceAdded {
-                    device_id: flock_protocol::session::DeviceId(
-                        *flock_protocol::ed25519_dalek::VerifyingKey::from_bytes(&device.ed25519)
-                            .expect("32B ed25519")
-                            .as_bytes(),
-                    )
-                    .0,
+                    // The registry id (SHA-256 of the Ed25519 key) — the id
+                    // `revoke --device`, the roster and the Web UI use. (It
+                    // used to echo the raw key, which no lookup accepts.)
+                    device_id: crate::netstate::registry_device_id(&device.ed25519),
                     vip: row.vip,
                 },
                 Err(e) => AdminResponse::Err { msg: e.to_string() },
@@ -431,4 +444,35 @@ pub async fn client(
     send_msg(&mut io, &req).await.map_err(|e| e.to_string())?;
     let resp: AdminResponse = recv_msg(&mut io).await.map_err(|e| e.to_string())?;
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real key passes; a random 32-byte string is rejected with a message
+    /// (instead of the old handler panic that surfaced as "early eof"). The
+    /// all-ones fixture decodes to an invalid point (not a square residue).
+    #[test]
+    fn device_ed25519_admission_check() {
+        let signing = flock_protocol::ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let valid: [u8; 32] = signing.verifying_key().to_bytes();
+        assert!(check_device_ed25519(&valid).is_ok());
+        // Find a definitely-invalid fixture by scanning (half of the random
+        // space is invalid).
+        let mut found_invalid = false;
+        for seed in 0u8..=255 {
+            let candidate = [seed; 32];
+            if flock_protocol::ed25519_dalek::VerifyingKey::from_bytes(&candidate).is_err() {
+                let err = check_device_ed25519(&candidate).unwrap_err();
+                assert!(err.contains("not a valid Ed25519 public key"), "{err}");
+                found_invalid = true;
+                break;
+            }
+        }
+        assert!(
+            found_invalid,
+            "an invalid fixture exists in the scanned space"
+        );
+    }
 }

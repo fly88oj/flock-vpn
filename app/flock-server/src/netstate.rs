@@ -788,6 +788,16 @@ impl StateStore {
 // review item 12; semantics/signatures unchanged)
 // ============================================================================
 
+/// The registry's device identifier: SHA-256 of the device's Ed25519 public
+/// key. Every registry row is keyed by it, and `revoke --device`, the
+/// roster and the Web UI all speak it — so the admin `device-add` answer
+/// must report this id, not the raw key (a consumer following the printed
+/// id into `revoke` would otherwise be told "not found"). The single
+/// derivation site for the single-server store.
+pub(crate) fn registry_device_id(ed25519: &[u8; 32]) -> [u8; 32] {
+    Sha256::digest(ed25519).into()
+}
+
 impl StateStore {
     /// Register a device (M7 adds hostname —— empty string lands as
     /// "(unknown)"; the VIP allocation pool goes first).
@@ -798,7 +808,7 @@ impl StateStore {
         ed25519: [u8; 32],
         hostname: &str,
     ) -> Result<DeviceRow, NetError> {
-        let device_id: [u8; 32] = Sha256::digest(ed25519).into();
+        let device_id = registry_device_id(&ed25519);
         let txn = self.db.begin_write().map_err(int_err)?;
         let out = {
             let mut devices = txn.open_table(DEVICES).map_err(int_err)?;
@@ -960,7 +970,7 @@ impl StateStore {
     }
 
     pub fn redeem_invite(&self, req: RedeemRequest<'_>) -> Result<RedeemOutcome, RedeemError> {
-        let device_id: [u8; 32] = Sha256::digest(req.device_ed25519).into();
+        let device_id = registry_device_id(&req.device_ed25519);
         // Root signature/structure validation + this cluster's identity
         // pinned, ahead of any state touch.
         let invite = flock_protocol::trust::InviteFile::from_bytes(req.invite_bytes)
@@ -1431,6 +1441,30 @@ mod tests {
             s.redeem_invite(req(&forged, "u4", 4, &root)).unwrap_err(),
             RedeemError::BadInvite(_)
         ));
+    }
+
+    /// The id an operator gets from `flock-server device-add` must be the one
+    /// `flock-server revoke --device` accepts (the registry key,
+    /// SHA-256 of the Ed25519 key) — not the raw Ed25519 key.
+    #[test]
+    fn registry_device_id_is_what_revoke_accepts() {
+        let s = store();
+        let ed = [7u8; 32];
+        s.register_device("u", [9; 32], ed, "").unwrap();
+        let raw_key_id = DeviceId(ed);
+        assert!(
+            s.revoke(&raw_key_id).is_err(),
+            "the raw Ed25519 key is not a registry id"
+        );
+        let id = DeviceId(registry_device_id(&ed));
+        let epoch = s.revoke(&id).expect("the registry id revokes the device");
+        assert!(epoch >= 1);
+        // And the single derivation site agrees with the literal formula the
+        // rows were keyed by before the helper existed.
+        assert_eq!(
+            registry_device_id(&ed),
+            <[u8; 32]>::from(Sha256::digest(ed))
+        );
     }
 
     #[test]

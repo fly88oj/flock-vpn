@@ -1025,6 +1025,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "windows-service",
+ "windows-sys",
+ "winreg",
 ]
 
 [[package]]

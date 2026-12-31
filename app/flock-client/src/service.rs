@@ -460,6 +460,16 @@ mod scm {
     /// expects).
     const STOP_HINT: Duration = Duration::from_secs(30);
 
+    /// The SCM status handle, reachable from the control handler (§7-M9
+    /// review F2 mirror, same shape as the server's `src/service.rs`):
+    /// filled right after `register()` returns so the Stop arm can report
+    /// STOP_PENDING **before** triggering the graceful shutdown (the handler
+    /// closure cannot capture the handle —— it does not exist yet at
+    /// registration time). The type is `Send + Sync` (windows-service 0.8.1
+    /// marks it so: the underlying SERVICE_STATUS_HANDLE is thread-safe).
+    static STATUS: std::sync::OnceLock<service_control_handler::ServiceStatusHandle> =
+        std::sync::OnceLock::new();
+
     /// SCM context (the dispatcher's extern callback cannot take closures ⇒
     /// passed through a OnceLock).
     struct ServiceCtx {
@@ -522,7 +532,25 @@ mod scm {
             crate::service::SERVICE_NAME,
             move |event| match event {
                 ServiceControl::Stop => {
+                    // §7-M9 review F2 (server mirror): report STOP_PENDING
+                    // first —— controls_accepted empty, exit 0, STOP_HINT
+                    // wait hint, checkpoint bumped —— then trigger the
+                    // graceful shutdown. The SCM observes a well-formed stop
+                    // transition instead of a Running → Stopped jump; the
+                    // state machine sets Stopped below once the daemon run
+                    // returns.
                     log_service_event(EventLevel::Info, "SCM Stop -> graceful shutdown");
+                    if let Some(status) = STATUS.get() {
+                        let _ = status.set_service_status(ServiceStatus {
+                            service_type: ServiceType::OWN_PROCESS,
+                            current_state: ServiceState::StopPending,
+                            controls_accepted: ServiceControlAccept::empty(),
+                            exit_code: ServiceExitCode::Win32(0),
+                            checkpoint: 1,
+                            wait_hint: STOP_HINT,
+                            process_id: None,
+                        });
+                    }
                     stop.notify_one();
                     ServiceControlHandlerResult::NoError
                 }
@@ -540,6 +568,9 @@ mod scm {
                 std::process::exit(2);
             }
         };
+        // Review F2: the handle is Copy + Send + Sync —— publish it for the
+        // control handler's STOP_PENDING report (see the STATUS docs).
+        let _ = STATUS.set(handler);
         /// Non-zero exit code for failure paths (the SCM/recovery policy
         /// recognizes failure exits by it; graceful shutdown = 0).
         const SVC_EXIT_FAILURE: u32 = 1;

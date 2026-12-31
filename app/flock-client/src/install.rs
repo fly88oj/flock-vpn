@@ -433,6 +433,85 @@ fn run_cmd(program: &str, args: &[&str], context: &str) -> Result<(), String> {
 // Windows: SCM service (windows-service crate) + event log source + HKCU Run
 // ============================================================================
 
+/// Wait budget for `stop()` to land in STOPPED (§7-M9 review F7b server
+/// mirror; polls every 200ms — windows-service has no wait_for_state).
+#[cfg(target_os = "windows")]
+const STOP_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Handle access for the "existing definition" opens (reinstall and
+/// uninstall): `stop()` requires STOP on this very handle (ControlService
+/// checks the handle's access, not the caller's token — server review N1
+/// mirror), the stop-wait poll needs QUERY_STATUS, the removal needs DELETE.
+#[cfg(target_os = "windows")]
+fn existing_definition_access() -> windows_service::service::ServiceAccess {
+    use windows_service::service::ServiceAccess;
+    ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS
+}
+
+/// The `open_service` error message (§7-M9 review F7a server mirror, the
+/// client wording): `ServiceManager::local_computer(CONNECT)` succeeds
+/// non-elevated, so the denial lands on `open_service(STOP|DELETE)` —— the
+/// raw "Access is denied" must name the elevation requirement. Pure
+/// function ⇒ unit-testable without the SCM. `verb` = "install" /
+/// "uninstall".
+#[cfg(target_os = "windows")]
+fn open_service_error(e: &windows_service::Error, verb: &str) -> String {
+    if let windows_service::Error::Winapi(e) = e {
+        if e.raw_os_error() == Some(5 /* ERROR_ACCESS_DENIED */) {
+            return format!(
+                "access denied: {verb}ing the service requires an administrator - re-run \
+                 `flock-client {verb}` from an elevated session"
+            );
+        }
+    }
+    format!("query service: {e}")
+}
+
+/// The `create_service` error message (§7-M9 review F7b server mirror):
+/// 1072 means the previous instance is still stopping (marked for delete
+/// until its process exits) —— not an administrator problem.
+#[cfg(target_os = "windows")]
+fn create_service_error(e: &windows_service::Error) -> String {
+    if let windows_service::Error::Winapi(e) = e {
+        if e.raw_os_error() == Some(1072 /* ERROR_SERVICE_MARKED_FOR_DELETE */) {
+            return "create service: previous instance still stopping - retry in a few seconds"
+                .into();
+        }
+    }
+    format!("create service (administrator required): {e}")
+}
+
+/// Poll until the service reports STOPPED (§7-M9 review F7b server mirror):
+/// `stop()` is asynchronous —— deleting immediately leaves the definition
+/// marked-for-delete until the process exits, and a reinstall's
+/// `create_service` then fails with 1072 plus a misleading "(administrator
+/// required)". Polls `query_status()` every 200ms up to `budget`.
+#[cfg(target_os = "windows")]
+fn wait_for_stopped(
+    service: &windows_service::service::Service,
+    budget: std::time::Duration,
+) -> Result<(), String> {
+    use windows_service::service::ServiceState;
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let state = service
+            .query_status()
+            .map_err(|e| format!("query service status: {e}"))?
+            .current_state;
+        match state {
+            ServiceState::Stopped => return Ok(()),
+            _ if std::time::Instant::now() >= deadline => {
+                return Err(format!(
+                    "previous instance did not reach STOPPED within {}s (still {state:?}) - \
+                     it finishes stopping on its own; retry in a few seconds",
+                    budget.as_secs()
+                ));
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn install_service(cfg_path: &Path) -> Result<(), String> {
     use std::ffi::OsString;
@@ -459,11 +538,20 @@ fn install_service(cfg_path: &Path) -> Result<(), String> {
             ))
         }
     };
-    // Idempotent reinstall: delete first when it exists (opened with DELETE
-    // access; skipped when absent).
-    match manager.open_service(crate::service::SERVICE_NAME, ServiceAccess::DELETE) {
+    // Idempotent reinstall: delete first when it exists — skipped when
+    // absent. §7-M9 review F7a (server mirror): a non-elevated session gets
+    // the denial spelled out here.
+    match manager.open_service(crate::service::SERVICE_NAME, existing_definition_access()) {
         Ok(existing) => {
+            // `stop()` needs SERVICE_STOP on this very handle (ControlService
+            // checks the handle's access, not the caller's token): without it
+            // a running instance is silently not stopped (server review N1
+            // mirror).
             let _ = existing.stop(); // stop a running instance (ignore not-running errors)
+                                     // Review F7b (server mirror): `stop()` is asynchronous —— wait
+                                     // for STOPPED before the delete, or the definition lingers
+                                     // marked-for-delete and the create below fails with 1072.
+            wait_for_stopped(&existing, STOP_WAIT_BUDGET)?;
             existing
                 .delete()
                 .map_err(|e| format!("delete old service definition: {e}"))?;
@@ -471,7 +559,7 @@ fn install_service(cfg_path: &Path) -> Result<(), String> {
         }
         Err(windows_service::Error::Winapi(e))
             if e.raw_os_error() == Some(1060 /* ERROR_SERVICE_DOES_NOT_EXIST */) => {}
-        Err(e) => return Err(format!("query existing service: {e}")),
+        Err(e) => return Err(open_service_error(&e, "install")),
     }
 
     let info = ServiceInfo {
@@ -492,7 +580,7 @@ fn install_service(cfg_path: &Path) -> Result<(), String> {
     };
     let service = manager
         .create_service(&info, ServiceAccess::ALL_ACCESS)
-        .map_err(|e| format!("create service (administrator required): {e}"))?;
+        .map_err(|e| create_service_error(&e))?;
     // Failure-recovery policy (§7-M6.3): restart on the 1st/2nd failure
     // (5s delay), no action from the 3rd on (capped at 3; graceful-shutdown
     // exit 0 does not trigger recovery — same semantics as
@@ -530,7 +618,6 @@ fn install_service(cfg_path: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn uninstall_service() -> Result<(), String> {
-    use windows_service::service::ServiceAccess;
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
     let manager = match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
@@ -543,20 +630,25 @@ fn uninstall_service() -> Result<(), String> {
             ))
         }
     };
-    let service = match manager.open_service(
-        crate::service::SERVICE_NAME,
-        ServiceAccess::STOP | ServiceAccess::DELETE,
-    ) {
-        Ok(s) => s,
-        Err(windows_service::Error::Winapi(e))
-            if e.raw_os_error() == Some(1060 /* ERROR_SERVICE_DOES_NOT_EXIST */) =>
-        {
-            println!("service not installed (idempotent skip)");
-            return Ok(());
-        }
-        Err(e) => return Err(format!("query service: {e}")),
-    };
+    let service =
+        match manager.open_service(crate::service::SERVICE_NAME, existing_definition_access()) {
+            Ok(s) => s,
+            Err(windows_service::Error::Winapi(e))
+                if e.raw_os_error() == Some(1060 /* ERROR_SERVICE_DOES_NOT_EXIST */) =>
+            {
+                println!("service not installed (idempotent skip)");
+                return Ok(());
+            }
+            // Review F7a (server mirror): the non-elevated denial lands here
+            // (the manager CONNECT succeeds) —— spell the elevation requirement
+            // out.
+            Err(e) => return Err(open_service_error(&e, "uninstall")),
+        };
     let _ = service.stop(); // stop a running instance (SCM Stop -> graceful shutdown; ignore not-running errors)
+                            // Review F7b (server mirror): wait for STOPPED before the delete ——
+                            // otherwise the definition lingers marked-for-delete until the process
+                            // exits (a reinstall in that window fails with 1072).
+    wait_for_stopped(&service, STOP_WAIT_BUDGET)?;
     service
         .delete()
         .map_err(|e| format!("delete service (administrator required): {e}"))?;
@@ -804,5 +896,56 @@ mod tests {
         // An empty argument still gets an empty quoted string (spec: the
         // empty string must be quoted).
         assert_eq!(desktop_quote_arg(""), "\"\"");
+    }
+
+    /// §7-M9 review F7a (server mirror): the non-elevated `open_service`
+    /// denial (ERROR_ACCESS_DENIED = 5) is spelled out with the elevation
+    /// requirement; other errors keep the plain query wording. Pure function
+    /// —— no SCM touched.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn open_service_denial_names_the_elevation_requirement() {
+        let denied = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(5));
+        for verb in ["install", "uninstall"] {
+            let msg = open_service_error(&denied, verb);
+            assert!(
+                msg.contains("administrator"),
+                "the denial names the elevation requirement: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("flock-client {verb}")),
+                "the remedy names the command: {msg}"
+            );
+        }
+        let other = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1060));
+        let msg = open_service_error(&other, "uninstall");
+        assert!(
+            msg.starts_with("query service:"),
+            "non-denial errors keep the plain wording: {msg}"
+        );
+    }
+
+    /// §7-M9 review F7b (server mirror): a 1072 create failure says
+    /// "previous instance still stopping" instead of the misleading
+    /// "(administrator required)".
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn create_service_1072_names_the_stop_race() {
+        let marked = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1072));
+        let msg = create_service_error(&marked);
+        assert!(
+            msg.contains("previous instance still stopping"),
+            "1072 names the still-stopping race: {msg}"
+        );
+        assert!(
+            !msg.contains("administrator"),
+            "1072 is not an elevation problem: {msg}"
+        );
+        let denied = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(5));
+        let msg = create_service_error(&denied);
+        assert!(
+            msg.contains("administrator"),
+            "other create errors keep the elevation wording: {msg}"
+        );
     }
 }

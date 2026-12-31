@@ -16,19 +16,41 @@
 //!
 //! `enroll` (multi-server join) is M4 scope (the §4 admission pipeline), not
 //! provided in this milestone —— declared as-is.
+//!
+//! Windows service surface (§7-M9): `install` / `uninstall` / `service`
+//! subcommands live in the **binary** crate (`mod service` / `mod install` /
+//! `mod winhost`) —— the library crate is `#![forbid(unsafe_code)]` and the
+//! raw Win32 calls (SetStdHandle log redirect, Event Log reporting, DACL
+//! hardening) need unsafe; the `windows-service` SCM dispatcher is safe and
+//! also sits here because it drives the process entry. Server-local
+//! implementation following the client precedent
+//! (`app/flock-client/src/service.rs` / `install.rs`); a parameterized
+//! client-side reuse was rejected to keep the client's tested surface
+//! untouched (§7-M9 decision, recorded in the module docs).
+
+// Binary-crate modules (§7-M9): Windows-only service/install/Win32 helpers +
+// the platform-neutral signal→token wiring shared with the SCM fallback.
+#[cfg(windows)]
+mod install;
+#[cfg(windows)]
+mod service;
+#[cfg(windows)]
+mod winhost;
 
 use std::path::PathBuf;
 
 use flock_server::admin::{client, AdminRequest, AdminResponse};
 use flock_server::config::ServerConfig;
 use flock_server::control::DevicePubs;
+use flock_server::shutdown::{Shutdown, ShutdownGuard};
 
 const USAGE: &str = "\
 flock-server [--config <server.toml>] [<subcommand>]
 
 Subcommands:
   (run)                          start the server (default; listener.mode = direct default / frp;
-                                 with [sync] mode=raft takes the multi-primary assembly - TCP fabric + SyncNode)
+                                 with [sync] mode=raft takes the multi-primary assembly - TCP fabric + SyncNode;
+                                 Ctrl-C / Ctrl-Break (Windows) / SIGTERM (Unix) shut down gracefully)
   init-cluster [--voters N --out DIR [--endpoints e1,e2,...]]
                                  single server: bootstrap the state store; --voters: generate
                                  multi-primary cluster material (root key root.seed + per-voter
@@ -54,6 +76,14 @@ Subcommands:
                                  native OPAQUE registration; prefers the admin endpoint;
                                  server not running => single-server direct write /
                                  multi-primary errors with explicit guidance)
+  install [--config <server.toml>]
+                                 Windows: install the SCM service flock-server (LocalSystem,
+                                 auto-start, failure-recovery restarts; administrator required)
+  uninstall                      Windows: stop + delete the service definition (idempotent)
+  service [--config <server.toml>]
+                                 run through the SCM dispatcher when started by the service
+                                 control manager; outside it (terminal/container) falls back
+                                 to the foreground run (debug form; Unix ExecStart equivalent)
 ";
 
 fn main() {
@@ -74,6 +104,11 @@ struct Cli {
 
 enum Cmd {
     Run,
+    /// §7-M9: Windows SCM service install/uninstall/run (binary-crate
+    /// modules; on non-Windows an explicit unsupported error).
+    Install,
+    Uninstall,
+    Service,
     InitCluster {
         voters: Option<usize>,
         out: Option<String>,
@@ -133,6 +168,18 @@ fn parse_args() -> Result<Cli, String> {
     let mut it = rest.into_iter().peekable();
     let cmd = match it.peek().map(|s| s.as_str()) {
         None | Some("run") => Cmd::Run,
+        Some("install") => {
+            it.next();
+            Cmd::Install
+        }
+        Some("uninstall") => {
+            it.next();
+            Cmd::Uninstall
+        }
+        Some("service") => {
+            it.next();
+            Cmd::Service
+        }
         Some("init-cluster") => {
             it.next();
             let (mut voters, mut out, mut endpoints) = (None, None, None);
@@ -434,6 +481,11 @@ async fn cmd_web_admin_add(cfg: ServerConfig, user: String) -> Result<(), String
         // Single-server direct write (the fallback precedent of Cmd::Invite:
         // probe before opening redb —— if the server is running, the database
         // lock is held).
+        // §7-M9 review F5: a direct write to the state store ⇒ harden first
+        // (same rationale as the Cmd::Invite fallback; the admin-endpoint
+        // path above deliberately skips hardening so a non-elevated local
+        // admin keeps working against a running service).
+        crate::harden_state_dir(&cfg)?;
         let (core, created) = flock_server::server::ServerCore::open_or_init(cfg)?;
         if created {
             eprintln!(
@@ -467,6 +519,30 @@ async fn cmd_web_admin_add(cfg: ServerConfig, user: String) -> Result<(), String
 
 fn run_cli() -> Result<(), String> {
     let cli = parse_args()?;
+    // Service surface (§7-M9) needs the config **path** only: the SCM service
+    // loads server.toml inside its own context (so a startup failure lands in
+    // the Event Log with the error text and `sc query` stays diagnosable),
+    // and install/uninstall never run the server. Loading the config here
+    // would make a broken config abort before the SCM entry can even report.
+    #[cfg(windows)]
+    match cli.cmd {
+        Cmd::Install => return install::install(&cli.config),
+        Cmd::Uninstall => return install::uninstall(),
+        Cmd::Service => return service::cmd_service(cli.config),
+        _ => {}
+    }
+    #[cfg(not(windows))]
+    match cli.cmd {
+        Cmd::Install | Cmd::Uninstall | Cmd::Service => {
+            return Err(
+                "install/uninstall/service are the Windows SCM subcommands (Unix deployments \
+                 use the systemd sample deploy/systemd/flock-server.service; the foreground \
+                 run is the default subcommand)"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
     let cfg = ServerConfig::load(&cli.config)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -480,6 +556,9 @@ fn run_cli() -> Result<(), String> {
                 endpoints,
             } => {
                 if let (Some(n), Some(out)) = (voters, out) {
+                    // (The material-generation path never touches state_dir ——
+                    // products land in --out; hardening applies to the
+                    // open_or_init path below.)
                     // Multi-primary cluster material (§4-1): root key +
                     // per-voter enrollment credentials + root-signed
                     // directory. endpoints = each voter's client-visible
@@ -516,7 +595,10 @@ fn run_cli() -> Result<(), String> {
                     println!("out={out} (keep root.seed secret; distribute node-*.bundle to each node + enroll)");
                     return Ok(());
                 }
-                let (core, created) = flock_server::server::ServerCore::open_or_init(cfg)?;
+                let (core, created) = {
+                    harden_state_dir(&cfg)?;
+                    flock_server::server::ServerCore::open_or_init(cfg)?
+                };
                 if !created {
                     return Err("state store already initialized (init-cluster is first-time only)".into());
                 }
@@ -530,6 +612,11 @@ fn run_cli() -> Result<(), String> {
                     .ok_or("bundle file failed to decode")?;
                 let cid = b.verify()?;
                 let ident = b.identity()?;
+                // §7-M9 review F5: enroll writes the state store directly
+                // (bundle.bin under state_dir) —— the directory must be
+                // hardened **before** the write, or the bundle inherits the
+                // ProgramData world-readable ACLs until the next `run`.
+                harden_state_dir(&cfg)?;
                 let dst = cfg.state_dir.join("bundle.bin");
                 // The bundle contains the node identity/hybrid seeds ⇒
                 // persisted 0600 (review item 1).
@@ -782,6 +869,15 @@ fn run_cli() -> Result<(), String> {
                     // Server not running: this process writes directly (a
                     // fresh state store is bootstrapped when uninitialized ——
                     // the fallback path for a first issuance).
+                    // §7-M9 review F5: a direct write to the state store ⇒
+                    // the directory must be hardened first (the bootstrapped
+                    // store would otherwise inherit world-readable ACLs
+                    // until the next `run`). The running-server path (the
+                    // admin endpoint above) deliberately skips this —— a
+                    // non-elevated local admin must stay able to run
+                    // `invite` against a running service without WRITE_DAC
+                    // on the (service-owned) directory.
+                    harden_state_dir(&cfg)?;
                     let (core, created) =
                         flock_server::server::ServerCore::open_or_init(cfg.clone())?;
                     if created {
@@ -845,60 +941,231 @@ fn run_cli() -> Result<(), String> {
                 }
             }
             Cmd::WebAdminAdd { user } => cmd_web_admin_add(cfg, user).await,
+            // Handled before the runtime starts (§7-M9 service surface: the
+            // SCM entry and the install/uninstall actions need no runtime,
+            // and `service` spawns its own runtime inside the dispatcher
+            // fallback) —— unreachable here on both platforms.
+            Cmd::Install | Cmd::Uninstall | Cmd::Service => {
+                unreachable!("handled before the runtime (service surface)")
+            }
             Cmd::Run => {
-                let mode = cfg.listener_mode()?;
-                // Multi-primary form (§6.2 M5 batch): TCP fabric + SyncNode +
-                // the server's own peer surface; the single-server path
-                // (default) unchanged.
-                #[cfg(feature = "multi-primary")]
-                if let Some(sync) = &cfg.sync {
-                    if sync.mode == "raft" {
-                        let (running, task, _admin) =
-                            flock_server::sync::run_raft(cfg, mode).await?;
-                        eprintln!(
-                            "flock-server: listening on {} (mode: {}, sync: raft)",
-                            running.local_addr(),
-                            match running {
-                                flock_server::server::RunningListener::Direct { .. } => "direct",
-                                flock_server::server::RunningListener::Frp { .. } => "frp",
-                            }
-                        );
-                        return match task.await {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(e)) => Err(e.to_string()),
-                            Err(e) => Err(e.to_string()),
-                        };
-                    }
-                }
-                #[cfg(not(feature = "multi-primary"))]
-                if let Some(sync) = &cfg.sync {
-                    if sync.mode == "raft" {
-                        return Err(
-                            "server.toml [sync] mode = \"raft\" requires a multi-primary build\n\
-                             (image build with --features multi-primary; single-server deployments use the default [sync] single)"
-                                .into(),
-                        );
-                    }
-                }
-                let (core, created) = flock_server::server::ServerCore::open_or_init(cfg)?;
-                if created {
-                    eprintln!("note: state store not initialized at startup - bootstrapped (use init-cluster first in production)");
-                }
-                let (running, task, _admin) = flock_server::server::run(core, mode).await?;
-                eprintln!(
-                    "flock-server: listening on {} (mode: {})",
-                    running.local_addr(),
-                    match running {
-                        flock_server::server::RunningListener::Direct { .. } => "direct",
-                        flock_server::server::RunningListener::Frp { .. } => "frp",
-                    }
-                );
-                match task.await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                }
+                // §7-M9 graceful-shutdown plumbing: one broadcast token ——
+                // signals (SIGTERM/SIGINT Unix; Ctrl-C/Ctrl-Break Windows)
+                // and the Windows SCM Stop handler (service.rs) trigger it;
+                // the accept loop (`run_with_shutdown`) and the Raft
+                // teardown (`sync::run_raft`) consume it. The watcher handle
+                // is held to the end of the run (dropping it would abort the
+                // watcher and silently disable graceful shutdown).
+                let stop = Shutdown::new();
+                let signal_task = signal_watcher(stop.clone());
+                let outcome = run_server(cfg, stop.handle()).await;
+                signal_task.abort(); // the token already fired (or the run failed); release the watcher
+                outcome
             }
         }
     })
+}
+
+/// The full server assembly shared by the foreground `run` (signals wired by
+/// the caller) and the Windows service form (SCM Stop wired by the caller) ——
+/// §7-M9. Log lines are byte-identical between the two forms (the Linux
+/// container gates grep them).
+///
+/// Shutdown contract: resolves when the token fires (accept loop stops, tun
+/// torn down, Raft replication shut down in the raft form) or on a fatal
+/// assembly error. An error that lands **after the token fired** is mapped
+/// to `Ok(())` ([`map_run_outcome`]) — SCM Stop during startup (e.g. while
+/// the raft waits for enroll/cluster-bootstrap, §7-M9 review F3) ends with
+/// exit 0, not a failure exit.
+async fn run_server(cfg: ServerConfig, stop: ShutdownGuard) -> Result<(), String> {
+    let res = run_server_inner(cfg, &stop).await;
+    map_run_outcome(res, stop.is_triggered())
+}
+
+/// The exit-semantics mapping (review F3): an error that happens after the
+/// stop token fired is the graceful path (the assembly unwound *because* of
+/// the shutdown request) ⇒ `Ok(())`; everything else passes through. Pure
+/// function ⇒ unit-testable.
+fn map_run_outcome(res: Result<(), String>, stop_triggered: bool) -> Result<(), String> {
+    if res.is_err() && stop_triggered {
+        return Ok(());
+    }
+    res
+}
+
+/// The assembly body of [`run_server`] (see there for the contract).
+async fn run_server_inner(cfg: ServerConfig, stop: &ShutdownGuard) -> Result<(), String> {
+    harden_state_dir(&cfg)?;
+    let mode = cfg.listener_mode()?;
+    // Multi-primary form (§6.2 M5 batch): TCP fabric + SyncNode +
+    // the server's own peer surface; the single-server path
+    // (default) unchanged.
+    #[cfg(feature = "multi-primary")]
+    if let Some(sync) = &cfg.sync {
+        if sync.mode == "raft" {
+            let (running, task, _admin, raft_shutdown) =
+                flock_server::sync::run_raft(cfg, mode, stop).await?;
+            eprintln!(
+                "flock-server: listening on {} (mode: {}, sync: raft)",
+                running.local_addr(),
+                match running {
+                    flock_server::server::RunningListener::Direct { .. } => "direct",
+                    flock_server::server::RunningListener::Frp { .. } => "frp",
+                }
+            );
+            return match task.await {
+                Ok(Ok(())) => {
+                    // Join the Raft graceful shutdown (stop replication,
+                    // drain in-flight writes) before the runtime drops
+                    // (§7-M9; the SCM Stopped report happens in service.rs
+                    // after this returns). The raft form's tun handle is
+                    // deliberately resident (sync::wire_local_peer's
+                    // `std::mem::forget`) and is released by process exit ——
+                    // every current caller exits right after this run
+                    // returns, so nothing is left open beyond the process
+                    // lifetime (review F6 note).
+                    let _ = raft_shutdown.await;
+                    Ok(())
+                }
+                Ok(Err(e)) => {
+                    // Review nit: the listen task ended in error — the
+                    // detached raft_shutdown watcher must not outlive the
+                    // run (abort it; the run is ending either way).
+                    raft_shutdown.abort();
+                    Err(e.to_string())
+                }
+                Err(e) => {
+                    raft_shutdown.abort();
+                    Err(e.to_string())
+                }
+            };
+        }
+    }
+    #[cfg(not(feature = "multi-primary"))]
+    if let Some(sync) = &cfg.sync {
+        if sync.mode == "raft" {
+            return Err(
+                "server.toml [sync] mode = \"raft\" requires a multi-primary build\n\
+                 (image build with --features multi-primary; single-server deployments use the default [sync] single)"
+                    .into(),
+            );
+        }
+    }
+    let (core, created) = flock_server::server::ServerCore::open_or_init(cfg)?;
+    if created {
+        eprintln!("note: state store not initialized at startup - bootstrapped (use init-cluster first in production)");
+    }
+    let (running, task, _admin) =
+        flock_server::server::run_with_shutdown(core.clone(), mode, stop).await?;
+    eprintln!(
+        "flock-server: listening on {} (mode: {})",
+        running.local_addr(),
+        match running {
+            flock_server::server::RunningListener::Direct { .. } => "direct",
+            flock_server::server::RunningListener::Frp { .. } => "frp",
+        }
+    );
+    let outcome = task.await;
+    // §7-M9 teardown (review F6): signal the pumps and release the tun
+    // handle. `PeerRouter::teardown` takes the handle out of the router and
+    // drops it, so the adapter (Windows: the wintun adapter itself, with its
+    // VIP/32 address + pool route) goes away with the handle —— nothing
+    // persistent left behind; on Linux a down-but-open tun fd may keep the
+    // read pump alive until the runtime drops (which every current caller
+    // does immediately at process exit). Accurate per-surface wording lives
+    // on `PeerRouter::teardown`.
+    core.teardown_dataplane();
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Signal → shutdown-token forwarding (§7-M9 foreground form; the Windows
+/// SCM path triggers the same token from its control handler instead).
+/// SIGTERM/SIGINT on Unix; Ctrl-C/Ctrl-Break on Windows (tokio `signal`).
+/// The task body is a separate async fn so the Windows service fallback can
+/// `rt.spawn(signal_watch_task(..))` from outside a `block_on` (the CLI run
+/// path spawns inside its own `block_on` via [`signal_watcher`]).
+async fn signal_watch_task(stop: Shutdown) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM registration");
+        let mut int = signal(SignalKind::interrupt()).expect("SIGINT registration");
+        tokio::select! {
+            _ = term.recv() => eprintln!("flock-server: SIGTERM -> graceful shutdown"),
+            _ = int.recv() => eprintln!("flock-server: SIGINT -> graceful shutdown"),
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Ctrl-Break registration can fail (no console): a failing
+        // registration drops that arm instead of the whole run (a
+        // service context has neither anyway).
+        let brk = tokio::signal::windows::ctrl_break().ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => eprintln!("flock-server: Ctrl-C -> graceful shutdown"),
+            _ = async {
+                match brk {
+                    Some(mut b) => { let _ = b.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => eprintln!("flock-server: Ctrl-Break -> graceful shutdown"),
+        }
+    }
+    stop.trigger();
+}
+
+/// Spawn the signal watcher (CLI run path; already inside a runtime context).
+fn signal_watcher(stop: Shutdown) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(signal_watch_task(stop))
+}
+
+/// Windows state hardening (§7-M9, review F1): before any state-store open,
+/// ensure the state directory exists and restrict its DACL (and the files in
+/// it) to SYSTEM + Administrators + the directory owner —— the default
+/// ProgramData inheritance would let every local user read the cluster root
+/// key / OPRF wraps. Missing directories are created **atomically** with the
+/// hardened DACL (creator = owner, no inheritance window); existing
+/// directories are re-verified including the **owner** (a squatter-owned
+/// pre-created directory is rejected — the `OW` ACE would otherwise grant
+/// the squatter Full Control). **Fail closed**: an ACL/owner that cannot be
+/// verified refuses the run (the caller propagates the error). No-op on
+/// non-Windows (POSIX 0600 covers the same files at creation, review item 1;
+/// the directory itself is root-owned in the systemd deployment).
+fn harden_state_dir(cfg: &ServerConfig) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        winhost::ensure_state_dir(&cfg.state_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cfg;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_run_outcome;
+
+    /// §7-M9 review F3: an error that lands after the stop token fired is
+    /// the graceful path (SCM Stop during startup ⇒ exit 0); an error
+    /// without the token stays an error; successes pass through untouched.
+    #[test]
+    fn run_outcome_mapping_treats_post_token_errors_as_graceful() {
+        let err = || Err("shutdown requested while waiting ...".to_string());
+        assert!(
+            map_run_outcome(err(), true).is_ok(),
+            "error after the token fired ⇒ graceful Ok"
+        );
+        assert!(
+            map_run_outcome(err(), false).is_err(),
+            "an error without the token stays an error"
+        );
+        assert!(map_run_outcome(Ok(()), true).is_ok(), "Ok stays Ok");
+        assert!(map_run_outcome(Ok(()), false).is_ok(), "Ok stays Ok");
+    }
 }

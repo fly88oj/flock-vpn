@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # webui_assert.sh —— M8 Web UI container integration assertions (docs/design.md §7-M8.9).
 #
+#   docker compose -f deploy/webui.yml down -v       # a FRESH topology
 #   docker compose -f deploy/webui.yml up -d --build
 #   bash deploy/webui_assert.sh
+#
+# Fresh topology required: W2 asserts exact user/peer counts (users_count=2,
+# peers_count=2), so a re-run against a persisted server volume FAILS W2
+# users/peers although nothing regressed - `down -v` first (also for the dual
+# project: docker compose -p flock-webui-dual -f deploy/webui.yml --profile dual down -v).
 #
 # This batch (M8b) runs the full W1–W7 set: W4 (client VIP reachability + login
 # chain) and W6 (dual-VIP data consistency) are new; W6 needs the dual tier
@@ -109,9 +115,12 @@ w2() {
   $W $B user-set-admin w2admin 0 >/dev/null; rc=$?
   [ "$rc" = "42" ] && echo "  cannot_demote_self(42) OK" || bad "W2 cannot_demote_self (rc=$rc)"
   # ④ Device fixture (admin-endpoint device-add —— TOFU pre-provisioning;
-  #    fixed 32B b64: x25519="A"*32, ed25519="B"*32) → peers list/revoke/audit.
+  #    fixed 32B b64: x25519="A"*32, ed25519 = the public key of Ed25519 seed
+  #    0x42*32 — a *valid* point; device-add rejects undecodable keys, and the
+  #    old "B"*32 fixture never registered: the handler panicked on it and the
+  #    fallback below silently picked another device) → peers list/revoke/audit.
   local dev_hex
-  dev_hex=$($COMPOSE exec -T server-a flock-server --config /etc/flock/server.toml     device-add --user w2bob     --device-x QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE     --device-ed QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI     2>/dev/null | sed -n 's/device_id=//p')
+  dev_hex=$($COMPOSE exec -T server-a flock-server --config /etc/flock/server.toml     device-add --user w2bob     --device-x QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE     --device-ed IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI     2>/dev/null | sed -n 's/device_id=//p')
   # Idempotent fallback: already registered (re-run) ⇒ take the device from the
   # peers list (deterministic device_id of the b64 fixture).
   if [ -z "$dev_hex" ]; then

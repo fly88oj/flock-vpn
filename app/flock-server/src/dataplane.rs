@@ -19,10 +19,24 @@
 //!    counterpart of the lease table; the cross-server ForwardEnvelope
 //!    forwarding surface belongs to M4 `flock-sync`, §2.2 step 3).
 //!
-//! Environments without tun (host unit tests, deployments without
-//! NET_ADMIN): [`PeerRouter::open`] logs and degrades to
-//! "control-flow-only" —— packet channels FIN gracefully, the client
-//! observes channel EOF (M2 behavior preserved).
+//! Environments without tun (host unit tests, macOS, deployments without
+//! the privilege to create the adapter): [`PeerRouter::open`] logs and
+//! degrades to "control-flow-only" —— packet channels FIN gracefully, the
+//! client observes channel EOF (M2 behavior preserved).
+//!
+//! Platform face (§7-M9 Windows server batch): the real assembly path is
+//! shared by **Linux and Windows** (the same `TunIo` + `route::apply`
+//! adapters the client daemon runs —— the Windows arm reuses `route.rs`
+//! `win32`: VIP/32 unicast address + the `100.64.0.0/16` on-link route
+//! through the IP Helper API, both owned by the adapter so teardown leaves
+//! nothing persistent). The log line names the reverse-path-filter side
+//! effect via [`flock_client::route::RP_FILTER_NOTE`] —— byte-identical to
+//! the old Linux line (`+ rp_filter=1`) and silent on Windows (the IP Helper
+//! plan changes nothing beyond the address and the route). The read pump on
+//! Windows runs the `try_recv` polling model **inside `TunIo`'s read-pump
+//! thread** (`flock_client::tun`): the [`TunSession`] channels this side
+//! consumes are identical on both platforms, so the kernel return-path task
+//! is platform-neutral.
 //!
 //! # Cancellation safety and session registration (key invariant)
 //!
@@ -46,10 +60,10 @@ use flock_protocol::mux::{send_packet, PacketChannel, Stream};
 use futures::io::AsyncRead as _;
 use tokio::sync::mpsc;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use flock_client::route::{self, RoutePlan};
 use flock_client::tun::TunIo;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use flock_client::tun::TunSpec;
 
 /// The server's own VIP (§2.2 "the server itself is also a peer, VIP
@@ -175,13 +189,13 @@ impl SessionIndex {
     }
 
     /// The currently registered outbound channel (for kernel return-path
-    /// routing). Call surface = the Linux compilation face's
+    /// routing). Call surface = the Linux/Windows compilation faces'
     /// `with_kernel_router_task` + the test profile (`outbound_sender` /
-    /// SessionIndex unit tests) —— the non-Linux non-test compilation face
-    /// has no caller, and the cfg alone avoids needing allow (dead_code is
-    /// analyzed per platform face; a Windows dev machine never sees the
-    /// Linux call sites).
-    #[cfg(any(test, target_os = "linux"))]
+    /// SessionIndex unit tests) —— the macOS non-test compilation face has
+    /// no caller, and the cfg alone avoids needing allow (dead_code is
+    /// analyzed per platform face; a macOS build never sees the Linux/
+    /// Windows call sites).
+    #[cfg(any(test, target_os = "linux", target_os = "windows"))]
     fn get(&self, vip: &[u8; 4]) -> Option<mpsc::Sender<Vec<u8>>> {
         self.map
             .lock()
@@ -203,16 +217,13 @@ impl SessionIndex {
 
 /// The single-server data-plane router (VIP → session packet channel).
 pub struct PeerRouter {
-    /// TUN device handle (**held alive**: the interface and routes live with
-    /// the handle —— never being read is its entire purpose, pure RAII
-    /// semantics; the real Linux assembly path writes Some, the non-Linux
-    /// degraded path is always None, and no platform's compilation face has
-    /// a read point). allow(dead_code) must cover all platforms
-    /// unconditionally: dead_code triggers precisely on the Linux
-    /// compilation face (written but never read), a unix face invisible to a
-    /// Windows dev machine.
-    #[allow(dead_code)]
-    tun: Option<Arc<TunIo>>,
+    /// TUN device handle, **takeable** at teardown (§7-M9 review F6): the
+    /// kernel-router task below holds a strong `Arc<PeerRouter>` (not the
+    /// tun), so a plain `Option<Arc<TunIo>>` field would keep the adapter
+    /// alive until the runtime drops —— teardown takes the handle out,
+    /// shuts the device down and drops it. The real Linux/Windows assembly
+    /// path writes `Some`, the macOS/degraded path stays `None`.
+    tun: Mutex<Option<Arc<TunIo>>>,
     /// Destination VIP → that session's outbound channel (kernel return path
     /// → peer; the generation guard is on [`SessionIndex`]).
     sessions: SessionIndex,
@@ -234,32 +245,34 @@ impl PeerRouter {
     /// Open the tun + routes and assemble the router; any step's failure
     /// logs and degrades to control-flow-only (the M2 host-test /
     /// no-NET_ADMIN deployment path). async: route configuration goes
-    /// through rtnetlink/tokio.
+    /// through rtnetlink (Linux) / the IP Helper API (Windows).
     ///
     /// `vip` = this node's tun VIP (single-server default [`SERVER_VIP`];
     /// in multi-primary form each node gets its own, §6.2).
     ///
-    /// Non-Linux platforms assemble no real device (the Windows wintun
-    /// runtime path is left for the M5 real-machine manual checklist per
-    /// §7-M3 —— host `cargo test` must never touch host drivers; macOS is
-    /// unverified, same §7-M3).
+    /// Platform face (§7-M9): **Linux and Windows** assemble the real device
+    /// (the same `TunIo` + `route` adapters the client daemon runs; on
+    /// Windows the failure log names the real cause —— access denied ⇒ needs
+    /// an administrator, module not found ⇒ `wintun.dll` missing beside the
+    /// exe). macOS stays explicitly control-flow-only/unverified (§7-M3) ——
+    /// host `cargo test` must never touch host drivers on any platform.
     pub async fn open(tun_name: &str, vip: Ipv4Addr) -> Arc<Self> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (tun_name, vip);
             eprintln!(
-                "flock-server: data plane assembles on Linux only (Windows real-machine M5 manual checklist / macOS unverified) - control-flow-only mode"
+                "flock-server: data plane assembles on Linux/Windows - macOS unverified (§7-M3) - control-flow-only mode"
             );
             Self::none()
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             match open_tun_with_route(tun_name, vip).await {
                 Ok(tun) => {
                     let sess = tun.session();
                     let kernel_tx = sess.tx.clone();
                     PeerRouter {
-                        tun: Some(Arc::new(tun)),
+                        tun: Mutex::new(Some(Arc::new(tun))),
                         sessions: SessionIndex::new(),
                         kernel_tx: Some(kernel_tx),
                         traffic: Mutex::new(None),
@@ -268,7 +281,7 @@ impl PeerRouter {
                     .with_kernel_router_task(sess, vip)
                 }
                 Err(()) => Arc::new(PeerRouter {
-                    tun: None,
+                    tun: Mutex::new(None),
                     sessions: SessionIndex::new(),
                     kernel_tx: None,
                     traffic: Mutex::new(None),
@@ -292,13 +305,13 @@ impl PeerRouter {
         tun_name: &str,
         vip: Ipv4Addr,
     ) -> Option<(Arc<TunIo>, flock_client::tun::TunSession)> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (tun_name, vip);
-            eprintln!("flock-server: data plane assembles on Linux only - multi-primary form control-flow-only mode");
+            eprintln!("flock-server: data plane assembles on Linux/Windows - macOS unverified (§7-M3) - multi-primary form control-flow-only mode");
             None
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             match open_tun_with_route(tun_name, vip).await {
                 Ok(tun) => {
@@ -325,7 +338,12 @@ impl PeerRouter {
     /// ⇒ dropped —— no ICMP unreachable/cross-server forwarding before M4,
     /// the §2.2 fault-tolerance strategy). M7: the kernel return path = the
     /// server's own tx (counting point, §7-M7.3).
-    #[cfg(target_os = "linux")]
+    ///
+    /// Platform-neutral by construction: the Windows `try_recv` polling read
+    /// model lives inside `TunIo`'s read-pump thread (§7-M9 —— `TunSession`
+    /// channels are identical on both platforms), so the task body never
+    /// branches on the platform.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn with_kernel_router_task(
         self: PeerRouter,
         mut sess: flock_client::tun::TunSession,
@@ -335,8 +353,10 @@ impl PeerRouter {
         let router = arc.clone();
         tokio::spawn(async move {
             // (The TunSession moves in whole: rx for routing; tx's survival
-            // keeps the write pump resident —— the server data plane never
-            // tears down.)
+            // keeps the write pump resident while the data plane runs ——
+            // review F6: `PeerRouter::teardown` closes the device, the pumps
+            // exit on the device erroring, and the taken handle drops the
+            // router's own Arc<TunIo> at that point.)
             while let Some(pkt) = sess.rx.recv().await {
                 let Some((src, dst)) = ipv4_src_dst(&pkt) else {
                     continue;
@@ -357,7 +377,7 @@ impl PeerRouter {
     /// Explicitly no data plane (test assembly).
     pub fn none() -> Arc<Self> {
         Arc::new(PeerRouter {
-            tun: None,
+            tun: Mutex::new(None),
             sessions: SessionIndex::new(),
             kernel_tx: None,
             traffic: Mutex::new(None),
@@ -365,12 +385,48 @@ impl PeerRouter {
         })
     }
 
+    /// Graceful-shutdown teardown (§7-M9, review F6): **take** the tun
+    /// handle out of the router, shut the device down, drop it. Taking (not
+    /// just signaling) matters because the kernel-router task holds a strong
+    /// `Arc<PeerRouter>`: a mere `shutdown()` would leave the handle alive
+    /// inside the router until the runtime drops, silently deferring the
+    /// adapter release to process exit.
+    ///
+    /// What is actually guaranteed, per surface: `shutdown()` closes the
+    /// device (`TunDevice::close`), so **on Windows** the pumps exit on the
+    /// device erroring (the read pump is the `try_recv` polling model inside
+    /// TunIo's thread) and the wintun adapter —— with its VIP/32 address and
+    /// the `100.64.0.0/16` route, all owned by the adapter —— goes away with
+    /// the handle. **On Linux** a down-but-open tun fd may keep the read
+    /// pump alive until the runtime drops (every current caller drops the
+    /// runtime immediately at process exit), and the final fd close rides
+    /// that same drop; the rtnetlink state was session-scoped. Either way
+    /// nothing persistent is left behind. The kernel injection channel is
+    /// left as-is: once the write pump exits (device closed), every
+    /// in-flight `serve_stream` injection observes a failed send and ends
+    /// its channel loop. A degraded (no-tun) router is a no-op. Idempotent
+    /// (the second call finds no handle).
+    pub fn teardown(&self) {
+        let taken = self.tun.lock().expect("router tun lock").take();
+        if let Some(tun) = taken {
+            tun.shutdown();
+            drop(tun);
+        }
+    }
+
+    /// Review F6 test surface: whether the tun handle has been taken out
+    /// (teardown consumed it).
+    #[cfg(test)]
+    pub(crate) fn tun_handle_taken(&self) -> bool {
+        self.tun.lock().expect("router tun lock").is_none()
+    }
+
     /// Test assembly: inject a kernel channel (no real tun; drives
     /// serve_stream in host integration tests).
     #[cfg(test)]
     pub(crate) fn with_kernel_tx(kernel_tx: mpsc::Sender<Vec<u8>>) -> Arc<Self> {
         Arc::new(PeerRouter {
-            tun: None,
+            tun: Mutex::new(None),
             sessions: SessionIndex::new(),
             kernel_tx: Some(kernel_tx),
             traffic: Mutex::new(None),
@@ -518,10 +574,13 @@ enum Step {
     InEof,
 }
 
-/// Linux: open the tun + configure routes (`100.64.0.0/16 → tun + the
-/// local VIP + rp_filter=1`). Failure logs and returns Err (the caller
-/// degrades to control-flow-only).
-#[cfg(target_os = "linux")]
+/// Linux/Windows: open the tun + configure routes (`100.64.0.0/16 → tun +
+/// the local VIP`; on Linux additionally rp_filter=1 —— the suffix comes
+/// from [`flock_client::route::RP_FILTER_NOTE`] so the Linux line stays
+/// byte-identical to the pre-§7-M9 text the container assert scripts grep,
+/// and the Windows line makes no rp_filter claim). Failure logs and returns
+/// Err (the caller degrades to control-flow-only).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn open_tun_with_route(tun_name: &str, vip: Ipv4Addr) -> Result<TunIo, ()> {
     let spec = TunSpec {
         name: tun_name.into(),
@@ -533,11 +592,33 @@ async fn open_tun_with_route(tun_name: &str, vip: Ipv4Addr) -> Result<TunIo, ()>
             match route::apply(&RoutePlan::new(&ifname, vip)).await {
                 Ok(()) => {
                     eprintln!(
-                        "flock-server: dataplane up: tun {} vip {vip} route {}/{} + rp_filter=1",
+                        "flock-server: dataplane up: tun {} vip {vip} route {}/{}{}",
                         tun.name(),
                         route::VIP_POOL.0,
-                        route::VIP_POOL.1
+                        route::VIP_POOL.1,
+                        route::RP_FILTER_NOTE
                     );
+                    // §2.2 relay prerequisite: device<->device traffic is
+                    // kernel forwarding (every inbound session packet is
+                    // injected into the tun; the kernel-router task hands the
+                    // kernel's output to the destination session). Non-fatal
+                    // when it cannot be arranged — device<->server traffic
+                    // does not need it — but said loudly: the symptom is 100%
+                    // loss between devices while everything else works
+                    // (measured on a real Windows host before this call
+                    // existed).
+                    #[cfg(windows)]
+                    if let Err(e) = route::enable_forwarding(&ifname) {
+                        eprintln!(
+                            "flock-server: WARNING {e} - device-to-device traffic will NOT be relayed until IPv4 forwarding is enabled on {ifname}"
+                        );
+                    }
+                    #[cfg(target_os = "linux")]
+                    if ip_forward_enabled() == Some(false) {
+                        eprintln!(
+                            "flock-server: WARNING net.ipv4.ip_forward=0 - device-to-device traffic will NOT be relayed (the tun relay is kernel forwarding); enable it: sysctl -w net.ipv4.ip_forward=1"
+                        );
+                    }
                     Ok(tun)
                 }
                 Err(e) => {
@@ -549,11 +630,60 @@ async fn open_tun_with_route(tun_name: &str, vip: Ipv4Addr) -> Result<TunIo, ()>
             }
         }
         Err(e) => {
+            // Linux keeps its exact container wording (the assert scripts
+            // grep it); Windows names the two real causes (§7-M9: access
+            // denied ⇒ needs an administrator, module not found ⇒ wintun.dll
+            // missing beside the exe).
+            #[cfg(target_os = "linux")]
             eprintln!(
                 "flock-server: tun open failed (control-flow-only mode; containers need --cap-add NET_ADMIN --device /dev/net/tun): {e}"
             );
+            #[cfg(windows)]
+            eprintln!(
+                "flock-server: tun open failed (control-flow-only mode): {e} - {}",
+                tun_open_failure_hint(&e)
+            );
             Err(())
         }
+    }
+}
+
+/// §2.2 relay prerequisite on Linux: device-to-device traffic is kernel
+/// forwarding through the tun, which needs `net.ipv4.ip_forward=1`. That is
+/// a per-namespace **host** setting this process deliberately does not
+/// change (turning a multi-homed host into a router is the administrator's
+/// call; containers and LXD guests have it on already, which is why the
+/// dependency stayed invisible for so long) — it is read and reported.
+/// `None` when the knob cannot be read (non-Linux kernel layout).
+#[cfg(target_os = "linux")]
+fn ip_forward_enabled() -> Option<bool> {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        .ok()
+        .map(|s| s.trim() != "0")
+}
+
+/// Platform-specific guidance appended to the Windows tun-open failure line
+/// (pure function, unit-testable without touching host drivers). The two
+/// causes seen in practice on a real Windows host: wintun adapter creation
+/// needs an administrator (os error 5 = access denied), and `wintun.dll`
+/// must sit next to the exe (os error 126 = module not found —— tun-rs
+/// loads it by file name). tun-rs failures arrive **wrapped**
+/// (`TunDevice::open` maps to `io::Error::other(format!(...))`, losing the
+/// raw code), so the code is recovered from the message tail `(os error N)`
+/// when `raw_os_error` is None.
+#[cfg(windows)]
+fn tun_open_failure_hint(e: &std::io::Error) -> &'static str {
+    let code = e.raw_os_error().or_else(|| {
+        let s = e.to_string();
+        let idx = s.rfind("(os error ")?;
+        let rest = &s[idx + "(os error ".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    });
+    match code {
+        Some(5) => "creating the wintun adapter requires an administrator (run elevated, or install as a service)",
+        Some(126) => "wintun.dll must sit next to the executable (official signed 0.14.1 amd64 build; see docs/manual/windows-server-test.md)",
+        _ => "see the tun-rs/wintun requirements in docs/manual/windows-server-test.md",
     }
 }
 
@@ -677,6 +807,117 @@ mod tests {
         // is reverse-covered by the m3 container: with tun ⇒ is_up).
         let router = PeerRouter::none();
         assert!(!router.is_up());
+    }
+
+    /// §7-M9 review F6: teardown **takes** the tun handle (the kernel-router
+    /// task's strong Arc<PeerRouter> must not keep the adapter alive), shuts
+    /// the device down, and is idempotent (double teardown = no-op). Uses a
+    /// mock device —— no host driver is touched.
+    #[test]
+    fn teardown_takes_the_tun_handle_and_is_idempotent() {
+        let dev: Arc<dyn flock_client::tun::TunDevice> =
+            Arc::new(flock_client::tun::MockTunDevice::default());
+        let tun = Arc::new(TunIo::from_arc(dev));
+        let router = PeerRouter {
+            tun: Mutex::new(Some(tun)),
+            sessions: SessionIndex::new(),
+            kernel_tx: None,
+            traffic: Mutex::new(None),
+            server_vip: None,
+        };
+        assert!(
+            !router.tun_handle_taken(),
+            "handle resident before teardown"
+        );
+        router.teardown();
+        assert!(router.tun_handle_taken(), "teardown took the handle out");
+        router.teardown(); // must be a silent no-op
+        assert!(router.tun_handle_taken(), "double teardown stays taken");
+        // The degraded flag (kernel channel) is unaffected by teardown.
+        assert!(!router.is_up());
+    }
+
+    /// §7-M9 review F6 (degraded face): a no-tun router's teardown is a
+    /// no-op from the start.
+    #[test]
+    fn teardown_on_a_degraded_router_is_a_noop() {
+        let router = PeerRouter::none();
+        router.teardown();
+        assert!(router.tun_handle_taken());
+        assert!(!router.is_up());
+    }
+
+    /// §7-M9: the dataplane-up log face per platform. Linux: byte-identical
+    /// to the pre-§7-M9 line (the container assert scripts grep it); Windows:
+    /// no rp_filter claim (the IP Helper plan changes nothing beyond the
+    /// address and the route —— RP_FILTER_NOTE is empty outside Linux).
+    #[test]
+    fn dataplane_up_line_matches_the_platform_face() {
+        let tun = "tun0";
+        let vip = Ipv4Addr::new(100, 64, 0, 1);
+        let line = format!(
+            "flock-server: dataplane up: tun {tun} vip {vip} route {}/{}{}",
+            flock_client::route::VIP_POOL.0,
+            flock_client::route::VIP_POOL.1,
+            flock_client::route::RP_FILTER_NOTE
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            line,
+            "flock-server: dataplane up: tun tun0 vip 100.64.0.1 route 100.64.0.0/16 + rp_filter=1",
+            "byte-identical to the pre-§7-M9 Linux line"
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                line, "flock-server: dataplane up: tun tun0 vip 100.64.0.1 route 100.64.0.0/16",
+                "the Windows face carries no rp_filter suffix"
+            );
+            assert!(
+                !line.contains("rp_filter"),
+                "the Windows face must not claim rp_filter=1"
+            );
+        }
+    }
+
+    /// §7-M9: the Windows tun-open failure hint names the two real causes
+    /// seen on a real host (access denied ⇒ needs an administrator; module
+    /// not found ⇒ wintun.dll missing beside the exe) —— including through
+    /// tun-rs's wrapped error shape (`io::Error::other("... (os error 5)")`).
+    /// Pure function —— no host driver touched.
+    #[cfg(windows)]
+    #[test]
+    fn windows_tun_open_failure_hint_names_the_causes() {
+        let denied = std::io::Error::from_raw_os_error(5);
+        assert!(
+            tun_open_failure_hint(&denied).contains("administrator"),
+            "os error 5 ⇒ administrator hint: {}",
+            tun_open_failure_hint(&denied)
+        );
+        let no_module = std::io::Error::from_raw_os_error(126);
+        assert!(
+            tun_open_failure_hint(&no_module).contains("wintun.dll"),
+            "os error 126 ⇒ wintun.dll hint: {}",
+            tun_open_failure_hint(&no_module)
+        );
+        // The wrapped form the TunDevice::open adapter actually produces
+        // (the localized message text is irrelevant to the classification ——
+        // only the `(os error N)` tail is recovered; a non-CJK localized
+        // placeholder stands in for a localized OS message).
+        let wrapped = std::io::Error::other(
+            "tun-rs create tun0: Zugriff verweigert. (os error 5)".to_string(),
+        );
+        assert!(
+            tun_open_failure_hint(&wrapped).contains("administrator"),
+            "the wrapped (os error 5) message is classified too: {}",
+            tun_open_failure_hint(&wrapped)
+        );
+        let other = std::io::Error::from_raw_os_error(87);
+        assert!(
+            !tun_open_failure_hint(&other).contains("administrator"),
+            "an unrelated error keeps the generic hint: {}",
+            tun_open_failure_hint(&other)
+        );
     }
 
     /// Review item 10: the per-session source VIP mismatch cap —— the first

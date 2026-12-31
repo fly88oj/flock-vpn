@@ -48,6 +48,18 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 # interval aligned with the session-layer keepalive of 10s).
 socket2 = "0.6"
 
+# §7-M9 Windows service surface (the server-local counterpart of the client's
+# service.rs/install.rs/winhost.rs; see src/service.rs for the reuse
+# decision): SCM dispatcher/install/recovery policy (windows-service, safe) +
+# winreg (event-log source registration) + windows-sys (facade-only: the
+# unsafe FFI in src/winhost.rs — SetStdHandle log redirect, Event Log
+# reporting, SDDL→SetNamedSecurityInfoW state-dir hardening; the library
+# crate stays #![forbid(unsafe_code)], these live in the binary crate).
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-service = "0.8"
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_EventLog", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
 [features]
 default = []
 # Multi-primary assembly (the §2.2/§3.11 M4 batch): NetBackend::Sync / the
@@ -59,8 +71,10 @@ multi-primary = []
 [dev-dependencies]
 # Integration tests (tests/control_flow.rs full-chain in-process;
 # tests/multi_primary.rs a 3-node in-memory cluster —— test-util =
-# MemoryFabric + RTT injection) multi-threaded runtime.
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# MemoryFabric + RTT injection) multi-threaded runtime. tokio test-util =
+# the paused clock (start_paused) for the startup-wait shutdown tests
+# (§7-M9 review F3) — dev side only, never in the production build.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3"
 flock-sync = { path = "../../crates/flock-sync", features = ["test-util"] }
 

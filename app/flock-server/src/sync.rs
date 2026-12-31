@@ -30,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
 use crate::config::{ListenerMode, ServerConfig};
-use crate::server::{run, ServerCore};
+use crate::server::{run_with_shutdown, ServerCore};
 
 /// Bundle wait window (layout order: init-cluster → enroll may be tens of
 /// seconds after up).
@@ -38,17 +38,31 @@ const BUNDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// Bootstrap/SetOprf wait window (15s retries inside open_sync cover the
 /// operations-side cluster-bootstrap).
 const CLUSTER_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Poll tick between startup-wait probes (the production cadence; the
+/// `*_with` variants inject shorter ticks for tests instead of sleeping
+/// 2s real time, §7-M9 review F3).
+const STARTUP_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+/// The raft form's honest startup upper bound (review F3): bundle wait +
+/// cluster readiness. Exported for the SCM state machine (binary-crate
+/// `service.rs`) so its StartPending wait hint covers the real wait window
+/// instead of the former blanket 30s.
+pub const STARTUP_WAIT_UPPER_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(BUNDLE_WAIT.as_secs() + CLUSTER_READY_WAIT.as_secs());
 
 /// Start the server in raft form (`server.toml [sync] mode = "raft"`; the
 /// §3.11 M5 batch hookup). The returned shape is isomorphic to
-/// [`crate::server::run`].
+/// [`crate::server::run`] plus the Raft-graceful-shutdown handle (4th
+/// element, §7-M9): after the listen task ends, the caller must await it so
+/// `SyncNode::shutdown` completes before the runtime drops.
 pub async fn run_raft(
     cfg: ServerConfig,
     mode: ListenerMode,
+    stop: &crate::shutdown::ShutdownGuard,
 ) -> Result<
     (
         crate::server::RunningListener,
         JoinHandle<std::io::Result<()>>,
+        JoinHandle<()>,
         JoinHandle<()>,
     ),
     String,
@@ -63,8 +77,11 @@ pub async fn run_raft(
         .clone()
         .unwrap_or_else(|| cfg.state_dir.join("bundle.bin"));
 
-    // 1. Wait for the enrollment bundle (the enroll product).
-    let bytes = wait_bundle(&bundle_path).await?;
+    // 1. Wait for the enrollment bundle (the enroll product). Shutdown-aware
+    //    (review F3): the SCM Stop token aborts the wait with a distinct
+    //    error instead of running out a 600s window the SCM was told would
+    //    only take 30s.
+    let bytes = wait_bundle(&bundle_path, stop).await?;
 
     // 2. TCP fabric (direct srvmesh interconnect; peer table =
     //    sync.raft_peers).
@@ -109,32 +126,25 @@ pub async fn run_raft(
         .map_err(|e| format!("sync node: {e}"))?,
     );
 
-    // Graceful shutdown (A7/A5's docker stop = SIGTERM): Raft shutdown first
-    // (stop replication, drain in-flight writes) then exit —— redb commits
-    // are already transactionally durable; this further narrows the
-    // in-flight write window.
-    {
+    // Graceful shutdown (A7/A5's docker stop = SIGTERM; §7-M9: the same
+    // token also carries the Windows SCM Stop): Raft shutdown first (stop
+    // replication, drain in-flight writes) then exit —— redb commits are
+    // already transactionally durable; this further narrows the in-flight
+    // write window. Signals are wired to the token by the process entry
+    // (main.rs); this task consumes it. The log line stays byte-identical to
+    // the pre-§7-M9 wording (it names the outcome, whatever the trigger
+    // source). The handle is returned so the caller joins it after the
+    // listen task ends (no process::exit —— the SCM Stopped state machine
+    // must still run).
+    let raft_shutdown = {
         let n = node.clone();
+        let stop = stop.clone();
         tokio::spawn(async move {
-            #[cfg(unix)]
-            {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("SIGTERM handler");
-                tokio::select! {
-                    _ = term.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+            stop.wait().await;
             eprintln!("flock-server: signal exit - Raft graceful shutdown");
             let _ = n.shutdown().await;
-            std::process::exit(0);
-        });
-    }
+        })
+    };
 
     // 4. Cluster bootstrap endpoint (bound **before** the ready wait, the
     //    §4-1 layout order): the submission channel for root-signed
@@ -149,17 +159,20 @@ pub async fn run_raft(
     eprintln!("flock-server: cluster bootstrap endpoint on {boot_bind} (root-signed submissions straight to Raft)");
 
     // 5. ServerCore (waits for Bootstrap+SetOprf to apply; the operations-side
-    //    cluster-bootstrap may come before or after).
-    let core = wait_cluster_ready(cfg.clone(), ident, node.clone()).await?;
+    //    cluster-bootstrap may come before or after). Shutdown-aware
+    //    (review F3): the token aborts the readiness wait.
+    let core = wait_cluster_ready(cfg.clone(), ident, node.clone(), stop).await?;
 
     // 6. The server's own peer surface: tun + local delivery/return path
     //    (§2.2).
     wire_local_peer(&core, &node).await;
 
-    // 7. Listener + admin (isomorphic to the single-server run). The router
-    //    is pre-set ⇒ run() does not open a same-named tun a second time.
+    // 7. Listener + admin (isomorphic to the single-server run, §7-M9
+    //    shutdown-aware). The router is pre-set ⇒ run() does not open a
+    //    same-named tun a second time.
     core.set_router(crate::dataplane::PeerRouter::none());
-    run(core, mode).await
+    let (running, task, admin) = run_with_shutdown(core, mode, stop).await?;
+    Ok((running, task, admin, raft_shutdown))
 }
 
 /// Admin port + 1 (the default slot of the dedicated cluster-bootstrap
@@ -242,9 +255,26 @@ async fn handle_bootstrap_conn(
 }
 
 /// Wait for the bundle file to appear (enroll may precede or follow
-/// startup).
-async fn wait_bundle(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let deadline = std::time::Instant::now() + BUNDLE_WAIT;
+/// startup). Shutdown-aware (§7-M9 review F3): the stop token aborts the
+/// wait with the distinct "shutdown requested while waiting ..." error so
+/// SCM Stop during startup ends promptly (the caller maps it to a graceful
+/// exit when the token has fired).
+async fn wait_bundle(
+    path: &std::path::Path,
+    stop: &crate::shutdown::ShutdownGuard,
+) -> Result<Vec<u8>, String> {
+    wait_bundle_with(path, BUNDLE_WAIT, STARTUP_TICK, stop).await
+}
+
+/// [`wait_bundle`] with injectable durations (tests use short total/tick
+/// constants instead of the 600s/2s production windows).
+async fn wait_bundle_with(
+    path: &std::path::Path,
+    total: std::time::Duration,
+    tick: std::time::Duration,
+    stop: &crate::shutdown::ShutdownGuard,
+) -> Result<Vec<u8>, String> {
+    let deadline = std::time::Instant::now() + total;
     loop {
         match std::fs::read(path) {
             Ok(b) => return Ok(b),
@@ -254,7 +284,12 @@ async fn wait_bundle(path: &std::path::Path) -> Result<Vec<u8>, String> {
                     path.display(),
                     deadline.saturating_duration_since(std::time::Instant::now())
                 );
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if !tick_or_stop(tick, stop).await {
+                    return Err(format!(
+                        "shutdown requested while waiting for enrollment bundle {}",
+                        path.display()
+                    ));
+                }
             }
             Err(e) => return Err(format!("read {}: {e}", path.display())),
         }
@@ -262,7 +297,8 @@ async fn wait_bundle(path: &std::path::Path) -> Result<Vec<u8>, String> {
 }
 
 /// ServerCore (waits for cluster readiness: Bootstrap + this server's OPRF
-/// wrap applied on this node).
+/// wrap applied on this node). Shutdown-aware (§7-M9 review F3), same
+/// contract as [`wait_bundle`].
 ///
 /// Only transient errors are retried (prefixed by
 /// [`crate::server::SYNC_NOT_READY_PREFIX`] —— the wrap has not replicated
@@ -273,8 +309,21 @@ async fn wait_cluster_ready(
     cfg: ServerConfig,
     ident: Arc<ServerIdentity>,
     node: Arc<flock_sync::SyncNode>,
+    stop: &crate::shutdown::ShutdownGuard,
 ) -> Result<Arc<ServerCore>, String> {
-    let deadline = std::time::Instant::now() + CLUSTER_READY_WAIT;
+    wait_cluster_ready_with(cfg, ident, node, CLUSTER_READY_WAIT, STARTUP_TICK, stop).await
+}
+
+/// [`wait_cluster_ready`] with injectable durations (tests).
+async fn wait_cluster_ready_with(
+    cfg: ServerConfig,
+    ident: Arc<ServerIdentity>,
+    node: Arc<flock_sync::SyncNode>,
+    total: std::time::Duration,
+    tick: std::time::Duration,
+    stop: &crate::shutdown::ShutdownGuard,
+) -> Result<Arc<ServerCore>, String> {
+    let deadline = std::time::Instant::now() + total;
     loop {
         match ServerCore::open_sync(cfg.clone(), ident.clone(), node.clone()).await {
             Ok(core) => return Ok(core),
@@ -282,8 +331,15 @@ async fn wait_cluster_ready(
                 if e.starts_with(crate::server::SYNC_NOT_READY_PREFIX)
                     && std::time::Instant::now() < deadline =>
             {
-                eprintln!("flock-server: {e} - retrying in 2s");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                // The tick names the real interval (2s in production; short
+                // under the paused-clock tests).
+                eprintln!("flock-server: {e} - retrying in {}s", tick.as_secs());
+                if !tick_or_stop(tick, stop).await {
+                    return Err(
+                        "shutdown requested while waiting for cluster readiness (Bootstrap/local OPRF wrap not applied yet)"
+                            .into(),
+                    );
+                }
             }
             Err(e) if e.starts_with(crate::server::SYNC_NOT_READY_PREFIX) => {
                 return Err(format!(
@@ -292,6 +348,17 @@ async fn wait_cluster_ready(
             }
             Err(e) => return Err(e), // permanent error (unsealing failure etc.) - propagate now
         }
+    }
+}
+
+/// One shutdown-aware wait tick (§7-M9 review F3): the stop token races the
+/// sleep, so a shutdown request ends the wait within the tick instead of
+/// after it. `false` ⇒ the token fired (the caller returns the distinct
+/// shutdown error); `true` ⇒ a normal tick elapsed, keep polling.
+async fn tick_or_stop(tick: std::time::Duration, stop: &crate::shutdown::ShutdownGuard) -> bool {
+    tokio::select! {
+        _ = stop.wait() => false,
+        _ = tokio::time::sleep(tick) => true,
     }
 }
 
@@ -346,4 +413,116 @@ impl flock_sync::PacketSink for KernelSink {
 fn verify_bundle(bytes: &[u8]) -> Result<crate::bundle::NodeBundle, String> {
     let b = crate::bundle::NodeBundle::from_bytes(bytes).ok_or("bundle file failed to decode")?;
     b.verify().map(|_| b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// §7-M9 review F3: the shared wait tick races the stop token against
+    /// the sleep —— the trigger ends the wait mid-tick, not after it (the
+    /// SCM Stop-during-startup path). Paused clock, trigger task on the same
+    /// virtual timeline: two full 2s ticks, then the 4.5s trigger aborts the
+    /// third — no real sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn tick_or_stop_resolves_promptly_on_trigger() {
+        let stop = crate::shutdown::Shutdown::new();
+        let g = stop.handle();
+        // Trigger at virtual T=4.5s (the paused runtime auto-advances while
+        // the loop below awaits its ticks).
+        let trigger = tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(4500)).await;
+                stop.trigger();
+            }
+        });
+        let mut ticks = 0u32;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !tick_or_stop(Duration::from_secs(2), &g).await {
+                    return;
+                }
+                ticks += 1;
+            }
+        })
+        .await
+        .expect("the tick loop resolves promptly on the trigger");
+        assert_eq!(
+            ticks, 2,
+            "two normal ticks, then the trigger aborts the third"
+        );
+        trigger.await.expect("trigger task joins");
+    }
+
+    /// §7-M9 review F3: the bundle wait returns the distinct
+    /// "shutdown requested while waiting ..." error when the token fires
+    /// (injectable durations: the 600s window cut to a few paused ticks;
+    /// the trigger lands at virtual T=5s).
+    #[tokio::test(start_paused = true)]
+    async fn wait_bundle_aborts_on_shutdown() {
+        let stop = crate::shutdown::Shutdown::new();
+        let g = stop.handle();
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("bundle.bin");
+        let trigger = tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                stop.trigger();
+            }
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            wait_bundle_with(&path, Duration::from_secs(600), Duration::from_secs(2), &g),
+        )
+        .await
+        .expect("no 600s wait once the token fires")
+        .expect_err("a missing bundle waits; after the trigger it aborts");
+        assert!(
+            res.contains("shutdown requested while waiting for enrollment bundle"),
+            "distinct shutdown error: {res}"
+        );
+        trigger.await.expect("trigger task joins");
+    }
+
+    /// §7-M9 review F3 (the working half): the bundle wait completes as
+    /// soon as the file appears — the shutdown-awareness never blocks the
+    /// happy path. The file lands at virtual T=35ms (three 10ms ticks).
+    #[tokio::test(start_paused = true)]
+    async fn wait_bundle_returns_when_file_appears() {
+        let stop = crate::shutdown::Shutdown::new();
+        let g = stop.handle();
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("bundle.bin");
+        let writer = tokio::spawn({
+            let p = path.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                std::fs::write(&p, b"bundle-bytes").expect("write bundle");
+            }
+        });
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(30),
+            wait_bundle_with(
+                &path,
+                Duration::from_secs(600),
+                Duration::from_millis(10),
+                &g,
+            ),
+        )
+        .await
+        .expect("resolves without running out the window")
+        .expect("bundle read");
+        assert_eq!(bytes, b"bundle-bytes");
+        writer.await.expect("writer task joins");
+    }
+
+    /// §7-M9 review F3: the exported upper bound is the sum of the two wait
+    /// windows (the SCM StartPending hint is sized from it in service.rs).
+    #[test]
+    fn startup_wait_upper_bound_covers_both_windows() {
+        assert_eq!(STARTUP_WAIT_UPPER_BOUND, Duration::from_secs(1200));
+    }
 }

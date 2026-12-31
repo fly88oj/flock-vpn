@@ -33,7 +33,10 @@
 //!   key + enrollment credential + root-signed directory);
 //! - [`sync`]: multi-primary runtime assembly (TCP fabric + SyncNode + the
 //!   server's own peer surface; feature `multi-primary`, the §6.2 M5
-//!   batch).
+//!   batch);
+//! - [`shutdown`]: the graceful-shutdown broadcast token (§7-M9: signals /
+//!   SCM Stop → "stop accepting" in the accept loop + Raft replication
+//!   teardown; consumed via `server::run_with_shutdown` / `sync::run_raft`).
 
 #![forbid(unsafe_code)]
 
@@ -91,6 +94,7 @@ pub mod dataplane;
 pub mod frp;
 pub mod netstate;
 pub mod server;
+pub mod shutdown;
 #[cfg(feature = "multi-primary")]
 pub mod sync;
 pub mod ticket;

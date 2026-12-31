@@ -266,6 +266,25 @@ impl ServerCore {
         *self.router.write().expect("router lock poisoned") = Some(router);
     }
 
+    /// Explicit data-plane teardown on graceful shutdown (§7-M9, review
+    /// F6): take the router out and let [`PeerRouter::teardown`] **take the
+    /// tun handle** (the kernel-router task's strong `Arc<PeerRouter>` would
+    /// otherwise keep the adapter alive until the runtime drops). Surface
+    /// truth: on Windows the pumps exit on the device erroring and the
+    /// wintun adapter —— with its VIP/32 address + the pool route —— is
+    /// released with the handle; on Linux a down-but-open tun fd may keep
+    /// the read pump alive until the runtime drops (the rtnetlink state was
+    /// session-scoped), and every current caller drops the runtime
+    /// immediately at process exit. Nothing persistent is left on either
+    /// platform (the §7-M9 Stop contract). Closing the device makes the
+    /// write pump exit, so in-flight `serve_stream` injections observe
+    /// failed sends and end.
+    pub fn teardown_dataplane(&self) {
+        if let Some(router) = self.router.write().expect("router lock poisoned").take() {
+            router.teardown();
+        }
+    }
+
     /// Post-registration admission for the revoke-register race (review
     /// item 5): a second directory verdict after `sessions.register` ——
     /// there is a millisecond-scale window between `respond`'s first lookup
@@ -818,20 +837,62 @@ impl ServerCore {
     ///   **politely closed right after acceptance** (FIN) and counted
     ///   ([`sessions_overlimit`], the admin stats surface).
     pub async fn serve_listener(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        // No shutdown token supplied ⇒ never triggered (the historical
+        // infinite-accept surface; tests and `run` keep this shape).
+        let never = crate::shutdown::Shutdown::new();
+        self.serve_listener_until(listener, never.handle()).await
+    }
+
+    /// Shutdown-aware accept loop (§7-M9): resolves when the token fires
+    /// ("stop accepting" —— pending sessions are torn down with the runtime;
+    /// the caller drives the explicit tun teardown via
+    /// [`ServerCore::teardown_dataplane`]) or on a fatal accept error. A
+    /// transient-error burst that races the shutdown still logs and backs
+    /// off inside the loop; the select arm only exits the loop, it does not
+    /// cancel the in-flight accept mid-handshake beyond the await point.
+    /// The guard is taken by value (it moves into the spawned task; callers
+    /// pass a clone).
+    pub async fn serve_listener_until(
+        self: Arc<Self>,
+        listener: TcpListener,
+        stop: crate::shutdown::ShutdownGuard,
+    ) -> std::io::Result<()> {
         let permits = Arc::new(tokio::sync::Semaphore::new(self.cfg.max_sessions.max(1)));
         let mut backoff_ms = 50u64;
         loop {
-            let (mut io, _peer) = match listener.accept().await {
-                Ok(a) => a,
-                Err(e) if is_transient_accept_error(&e) => {
-                    eprintln!(
-                        "flock-server: transient accept error ({e}) - continuing in {backoff_ms}ms"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                    backoff_ms = (backoff_ms * 2).min(1000);
-                    continue;
+            let (mut io, _peer) = tokio::select! {
+                // Shutdown wins the race with a blocking accept (biased: the
+                // accept arm is cancellation-safe —— a completed accept is
+                // processed, a pending one is dropped with the listener).
+                biased;
+                _ = stop.wait() => {
+                    eprintln!("flock-server: shutdown token fired - stopping the accept loop");
+                    return Ok(());
                 }
-                Err(e) => return Err(e),
+                accepted = listener.accept() => match accepted {
+                    Ok(a) => a,
+                    Err(e) if is_transient_accept_error(&e) => {
+                        eprintln!(
+                            "flock-server: transient accept error ({e}) - continuing in {backoff_ms}ms"
+                        );
+                        // The backoff sleeps **inside** the select (review
+                        // nit): a shutdown request arriving during an error
+                        // burst ends the loop promptly instead of after the
+                        // sleep.
+                        let ms = backoff_ms;
+                        tokio::select! {
+                            biased;
+                            _ = stop.wait() => {
+                                eprintln!("flock-server: shutdown token fired - stopping the accept loop");
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms * 2).min(1000);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
             };
             backoff_ms = 50;
             // Concurrency cap: when saturated, politely close after
@@ -917,10 +978,34 @@ impl RunningListener {
 /// starts with it; since M3 the data plane is assembled along the way).
 ///
 /// `serve_listener` is an infinite loop —— the JoinHandle returned by `run`
-/// does not normally end; abort stops the accepts.
+/// does not normally end; abort stops the accepts. The shutdown-aware form
+/// is [`run_with_shutdown`] (§7-M9); this wrapper keeps the historical
+/// never-stops shape for tests and existing callers.
 pub async fn run(
     core: Arc<ServerCore>,
     mode: ListenerMode,
+) -> Result<
+    (
+        RunningListener,
+        JoinHandle<std::io::Result<()>>,
+        JoinHandle<()>,
+    ),
+    String,
+> {
+    let never = crate::shutdown::Shutdown::new();
+    run_with_shutdown(core, mode, &never.handle()).await
+}
+
+/// The shutdown-aware assembly (§7-M9 Windows server batch): identical to
+/// [`run`] except the accept loop is driven by `stop` (fires ⇒ the listen
+/// task ends with `Ok(())`; the caller then tears the data plane down via
+/// [`ServerCore::teardown_dataplane`]). Producers = the foreground signal
+/// watcher (main.rs) and the Windows SCM Stop handler (src/service.rs, the
+/// binary crate).
+pub async fn run_with_shutdown(
+    core: Arc<ServerCore>,
+    mode: ListenerMode,
+    stop: &crate::shutdown::ShutdownGuard,
 ) -> Result<
     (
         RunningListener,
@@ -969,10 +1054,18 @@ pub async fn run(
             let local = listener
                 .local_addr()
                 .map_err(|e| format!("local_addr: {e}"))?;
-            let task = tokio::spawn(core.clone().serve_listener(listener));
+            let task = tokio::spawn(core.clone().serve_listener_until(listener, stop.clone()));
             Ok((RunningListener::Direct { local }, task, admin))
         }
         ListenerMode::Frp { bind, plan } => {
+            // §7-M9 review F4: frp is not verified on Windows (the §7-M9
+            // boundary) —— say so at assembly time, once, before any frp
+            // subprocess is spawned; Direct mode is the supported Windows
+            // form.
+            #[cfg(windows)]
+            eprintln!(
+                "flock-server: frp listener mode is not verified on Windows (Direct mode is the supported Windows form, §7-M9)"
+            );
             let (listener, managed) = crate::frp::start(plan, bind)
                 .await
                 .map_err(|e| format!("frp: {e}"))?;
@@ -984,7 +1077,7 @@ pub async fn run(
             let local = listener
                 .local_addr()
                 .map_err(|e| format!("local_addr: {e}"))?;
-            let task = tokio::spawn(core.clone().serve_listener(listener));
+            let task = tokio::spawn(core.clone().serve_listener_until(listener, stop.clone()));
             Ok((RunningListener::Frp { local, managed }, task, admin))
         }
     }
