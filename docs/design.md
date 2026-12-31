@@ -589,8 +589,27 @@ Responsibility chain: **access → authentication → registry → session → f
   injection (vpn-mesh §1.1: neither platform has a native equivalent API; the fd must be injected
   by the upper framework — this is a seam the library must leave).
 - Routing: Linux rtnetlink 0.23.0 (/16 pool pointing to TUN + rp_filter=1 reverse-path filtering,
-  innernet recommendation, vpn-mesh §3.3); Windows uses the wintun routing API; Android goes
+  innernet recommendation, vpn-mesh §3.3); Windows uses the IP Helper API (`route.rs` `win32`:
+  VIP/32 unicast address + the pool as an on-link route on the wintun adapter — the same call
+  shapes as tun-rs's own address configuration, no netsh/route.exe subprocess); Android goes
   through `VpnService.Builder` routing parameters.
+- Kernel forwarding (the server's device↔device relay): every inbound session packet is injected
+  into the TUN and the kernel-router task hands the kernel's output to the destination session —
+  the **kernel** forwards between devices (a packet for the server's own VIP is delivered
+  locally and needs nothing). Linux relies on `net.ipv4.ip_forward=1`, a host setting the
+  deployment owns (`deploy/systemd/flock-server.service`; the server warns when it is 0 —
+  containers and LXD guests have it on, which kept the dependency invisible until a real
+  Windows host lost 100% of device↔device traffic); Windows disables forwarding per interface
+  by default, so the server enables it on **its own adapter** through `SetIpInterfaceEntry`
+  (`route::enable_forwarding`; non-fatal + WARNING when it fails). A router that forwards a
+  packet back out the interface it arrived on sends an ICMP redirect — for this relay the
+  "better route" it advertises is the same tunnel, so the message is pure noise, and `ping`
+  counts each one as an error and stops early: client↔client pings read `+N errors` while
+  the data path is fine (measured on Windows with iperf3 at 107 Mbit/s alongside). **Windows**
+  has no send-side switch (`EnableICMPRedirect` only governs the redirects it honours), so the
+  installer blocks the outbound redirects with a firewall rule — `Flock VPN (no ICMP
+  redirect)`, created by `deploy/windows-server-setup.ps1`, removed with the other install
+  rules.
 - TCP-over-TCP mitigation: per-inner-stream rate limiting and queue management (avoiding
   amplification contention across multiple inner streams; the weak-network collapse mechanism is in
   vpn-mesh §3.2); P2P direct connections go on the long-term roadmap (self-hosted node xtcp); not
@@ -2143,6 +2162,95 @@ wasm downloadable) goes into CI.
   memory sampling under 120-point polling, and the deployment-doc section (ports/access methods/
   trust boundaries/no reverse-proxy promise).
 
+### M9 Windows server (Direct-mode data plane + SCM service install)
+
+The server's data plane and service surface reach Windows (the client's §2.3/§7-M6 Windows work
+reused; the Linux faces stay byte-identical):
+
+- **Data plane assembles on Linux/Windows** (`app/flock-server/src/dataplane.rs`): the shared
+  `open_tun_with_route` arms cover both platforms — `TunIo::open` (tun-rs; on Windows the
+  wintun adapter needs `wintun.dll` beside the exe **and an administrator**) + `route::apply`
+  (the client's `route.rs` `win32` arm: VIP/32 unicast address + the `100.64.0.0/16` on-link
+  route through the IP Helper API; both owned by the adapter ⇒ teardown leaves nothing
+  persistent). The dataplane-up log suffix comes from `route::RP_FILTER_NOTE`: byte-identical
+  `+ rp_filter=1` on Linux (the container assert scripts grep it), **no rp_filter claim on
+  Windows**. IPv4 forwarding is then enabled on the adapter (`route::enable_forwarding`, §2.3
+  kernel forwarding): the first elevated run measured device↔server 0% loss and
+  device↔device 100% loss before it existed; after the fix the runs measured
+  `Forwarding=Enabled NlMtu=1280` on the adapter and device↔device iperf3 at 113 Mbit/s.
+  Forwarding back out of the same adapter makes the Windows stack send ICMP redirects (§2.3),
+  suppressed by the installer's firewall rule — the next run's client↔client pings went from
+  `+2 errors` to 3/3 with 0% loss. The Windows read pump is `try_recv` polling **inside TunIo's read-pump thread**
+  (§2.3) — the `TunSession` channels the kernel return-path task consumes are
+  platform-neutral, so `with_kernel_router_task` is unmodified. Tun-open failures on Windows
+  name the real cause (os error 5 ⇒ needs an administrator; 126 ⇒ `wintun.dll` missing). A
+  tun-open failure keeps the degradation semantics (control-flow-only + explicit log); the
+  degraded server FINs packet channels, so clients cycle reconnects — documented degradation,
+  not a hang. macOS stays explicitly control-flow-only/unverified (§7-M3).
+- **Graceful shutdown plumbing** (`src/shutdown.rs`): one broadcast token (`watch<bool>`;
+  guards retain a sender clone so an owner finishing early cannot spuriously release
+  waiters). Producers: the foreground signal watcher (SIGTERM/SIGINT Unix; Ctrl-C/Ctrl-Break
+  Windows) and the SCM Stop handler. Consumers: `ServerCore::serve_listener_until`
+  ("stop accepting") + the Raft assembly (`sync::run_raft` — `SyncNode::shutdown` before the
+  runtime drops; the historical "signal exit - Raft graceful shutdown" line is preserved).
+  `ServerCore::teardown_dataplane` ends the data plane at the end of the run: the
+  router's tun handle is **taken out** (`Mutex<Option<Arc<TunIo>>>`, review F6 — the
+  kernel-router task holds a strong `Arc<PeerRouter>`, so a mere shutdown signal would
+  defer the adapter release to process exit) and dropped after `shutdown()`. Surface
+  truth per platform: on Windows the pumps exit on the device erroring (the read pump
+  is the `try_recv` polling model inside TunIo's thread) and the wintun adapter — with
+  its VIP/32 address + the pool route — is released with the handle; on Linux a
+  down-but-open tun fd may keep the read pump alive until the runtime drops (the
+  rtnetlink state was session-scoped), and every current caller drops the runtime
+  immediately at process exit. Nothing persistent is left either way. The raft form's
+  resident handle (`sync::wire_local_peer`'s `std::mem::forget`) is likewise released
+  at process exit, which its callers do immediately.
+- **SCM service** (`flock-server install`/`uninstall`/`service`; binary-crate modules
+  `service.rs`/`install.rs` — the library crate keeps `#![forbid(unsafe_code)]`, the raw
+  Win32 FFI lives in `winhost.rs`): service `flock-server` ("Flock VPN Server"), LocalSystem,
+  OWN_PROCESS, AUTO_START, the client's failure-recovery policy (restart×2 @5s, none from the
+  3rd, 24h reset) and event-log source. `service` = the SCM state machine (StartPending →
+  Running → Stopped; SCM Stop ⇒ STOP_PENDING is **actually reported** first — empty
+  controls_accepted, exit 0, the 30s wait hint, checkpoint bumped, via a `OnceLock`
+  `ServiceStatusHandle` published right after `register()` — then the graceful path
+  runs and Stopped lands with exit 0; review F2). The StartPending hint is honest per
+  form (review F3): 30s for the single-server assembly, `sync::STARTUP_WAIT_UPPER_BOUND
+  + 60s` for the raft form, whose bundle wait and cluster-readiness wait are
+  shutdown-aware (the token races the poll tick; a "shutdown requested while waiting
+  ..." error after the token fired maps to a graceful exit 0 in `run_server`). Outside
+  the SCM it falls back to the foreground run. **Service logs**: under the SCM stdout+stderr are
+  redirected to `<state_dir>/flock-server.log` (append; `SetStdHandle` before the runtime
+  starts) and start/stop/fatal errors land in the Event Log **with the error text** (so
+  `sc query` = stopped is diagnosable).
+- **State hardening**: the state directory's DACL is restricted (SDDL
+  `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)` via `SetNamedSecurityInfoW` — a
+  protected DACL strips the ProgramData inheritance, OICI propagates to the files) to
+  SYSTEM + Administrators + owner, with a read-back verification; **fail closed**
+  (refuse to start). Scope (review F5): every path that writes the state store
+  directly — startup/`run`/`service`, `init-cluster`, `enroll`, and the not-running
+  direct-write fallbacks of `invite` and `web-admin-add` — hardens first; the
+  loopback-admin paths (`stats`/`redeem`/`device-add`/`revoke`/running-server
+  `invite`) deliberately do not, so a non-elevated local admin can operate a running
+  service without WRITE_DAC on the service-owned directory. Owner verification +
+  atomic creation (review F1): after applying the DACL the directory's owner is read
+  back (`GetNamedSecurityInfoW` → `ConvertSidToStringSidW`) and must be `S-1-5-18`
+  (SYSTEM), `S-1-5-32-544` (Builtin Administrators) or the current process user — a
+  pre-created squatter-owned directory would otherwise receive Full Control through
+  the `OW` ACE; a missing directory is created with `CreateDirectoryW` + the SDDL
+  descriptor (creator = owner, protected DACL from the first byte — no inheritance
+  window), with parents created plainly (non-secret). POSIX 0600 keeps covering the
+  same files on Unix (review item 1 posture unchanged there).
+- **Boundaries**: the frp listener mode compiles on Windows but is **not verified** there
+  (selecting it logs, once at assembly:
+  `flock-server: frp listener mode is not verified on Windows (Direct mode is the
+  supported Windows form, §7-M9)`); tray/launchd — out of scope (systemd sample unchanged); the
+  reuse decision: server-local service/install modules instead of parameterizing the client's
+  tested helpers (both follow the same documented SCM/registry pattern; cross-reference
+  comments name it). Live-test record: docs/manual/windows-server-test.md (G3 service form,
+  G4 SCM, G5 dual raft, G6 ACL evidence) — all four measured on the real Windows node; the
+  elevated one-shot's run 4 (2026-12-23) ended `verdict: ALL GREEN` after two product defects
+  found by the earlier runs were fixed (kernel forwarding, ICMP redirects).
+
 ---
 
 ## 8. Risks and countermeasures
@@ -2514,3 +2622,16 @@ wasm downloadable) goes into CI.
   Mutex-poison handling switched to into_inner;
   ⑧ this changelog entry is the 8th item (the design.md wording synced with the implementation's
   behavior).
+- 2026-12-22 M9 landed (Windows server, this batch): §7-M9 above in full — the server data plane
+  assembles on Windows (shared open_tun_with_route + RP_FILTER_NOTE suffix; Linux log faces
+  byte-identical, the Windows failure line names the real cause), the graceful-shutdown token
+  (shutdown.rs; serve_listener_until + run_with_shutdown + run_raft's 4-tuple with the
+  Raft-shutdown join), the SCM service install/uninstall/service subcommands with the
+  <state_dir>/flock-server.log redirect + Event Log entries, the state-dir DACL hardening
+  (fail closed, read-back verified), and the deploy/docs assets (windows-server-setup.ps1 +
+  winserver_assert.ps1/.sh + winserver.yml + windows-server-test.md). Gates at land time:
+  host cargo test --workspace --all-features 303 passed / 0 failed / 6 ignored (baseline 292
+  + 11 new); Linux container clippy+test 298 passed / 0 failed / 6 ignored; the non-elevated
+  real-machine smoke (foreground flock-server.exe on 19443/19444/19800, 2 Linux container
+  clients: device-add/invite/login/peers/webui-loopback/revoke) PASS=4 FAIL=0; the live
+  service/raft items remain for the elevated harness (windows-server-test.md).

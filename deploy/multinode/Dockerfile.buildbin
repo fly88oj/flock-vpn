@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Dockerfile.buildbin —— release-binary build for the real multi-machine
 # networking test (real-machine checklist docs/manual/multinode-test.md).
 #

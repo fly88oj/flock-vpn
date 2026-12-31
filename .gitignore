@@ -4,3 +4,4 @@ target/
 # Multi-machine test build artifacts (the --output directory of
 # deploy/multinode/Dockerfile.buildbin).
 deploy/multinode/out/
+/dist/

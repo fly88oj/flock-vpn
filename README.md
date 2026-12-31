@@ -26,6 +26,7 @@ anchors.
 | OPAQUE login + trust anchor | RFC 9807 aPAKE (the password never leaves the client; offline dictionary attacks require compromising the server); two pinning paths: TOFU first connect / the strong invite-file path |
 | Roster and observability | `flock-client peers` (VIP/hostname/account/online/latency/traffic, `--json` machine-readable); server `stats` snapshot + Web UI (M8) |
 | Cross-platform client | Windows / macOS / Linux first (tun-rs native paths), Android/iOS reserved via the fd-injection seam; system service + tray |
+| Server platforms | Linux first (containers + the systemd sample unit); **Windows supported in Direct mode** with the SCM service install (`flock-server install` / `uninstall` / `service`) — the official signed `wintun.dll` must sit next to `flock-server.exe`; the **frp listener mode is not verified on Windows** (it compiles; selecting it logs `frp listener mode is not verified on Windows (Direct mode is the supported Windows form, §7-M9)` once at assembly) |
 
 ## Architecture
 
@@ -109,6 +110,51 @@ generates the root key and each node's enrollment bundle; `enroll` / `cluster-bo
 `cluster-invite` finish the mesh — the full real-machine topology walkthrough is in
 [docs/manual/multinode-test.md](docs/manual/multinode-test.md).
 
+### Real-machine onboarding (the provisioning path the container gates and the multi-machine test exercise)
+
+Per client machine — Windows, Linux and (unverified) macOS share it; every `flock-client`
+call takes `--config <client.toml>`:
+
+1. **On the client**: `flock-client gen-keys` prints `device-x=`/`device-ed=`.
+2. **On the server** (the admin endpoint is loopback-only, so this runs on the server host):
+   ```bash
+   flock-server device-add --user <account> --device-x <b64> --device-ed <b64>   # prints vip=100.64.0.N
+   flock-server invite --ttl-secs 86400 > invite.b64
+   ```
+   `<account>` is created on first use; one account may own several devices.
+3. **On the client**: `flock-client invite <invite.b64>` (pins the cluster root key), then record
+   the VIP the server printed — `vip = "100.64.0.N"` in `client.toml` (or the `state_dir/vip`
+   file).
+4. **On the client**: `flock-client login` — the first login of an account **sets** its password
+   (typed locally, OPAQUE — it never leaves the client); further devices of the same account type
+   the same password.
+5. **On the client**: `flock-client install` (Windows/macOS: administrator; Linux: root) →
+   system service + tray autostart. `flock-client status` / `flock-client peers` verify.
+
+Prerequisites: Windows needs the official signed `wintun.dll` next to `flock-client.exe` and
+the administrator context for the daemon (the installed service runs as LocalSystem); Linux needs
+root for tun + routes — and, on a **server** host, `net.ipv4.ip_forward=1` (device↔device traffic
+is kernel forwarding through the server's tun; the sample unit sets it, the server warns when it
+is off — a Windows server enables forwarding on its own adapter by itself, and its installer
+blocks the outbound ICMP redirects the stack would otherwise send for that relayed traffic);
+service/elevation/firewall details are in [docs/manual/service-install.md](docs/manual/service-install.md).
+
+Deployment assets: [deploy/server.example.toml](deploy/server.example.toml) +
+[deploy/client.example.toml](deploy/client.example.toml) (real-machine configs),
+[deploy/systemd/flock-server.service](deploy/systemd/flock-server.service) (server unit),
+[deploy/windows-join.ps1](deploy/windows-join.ps1) (one-shot Windows onboarding: steps 1–5 plus the
+service install and the VPN-peer firewall rule; the server side either over ssh or by copy-paste),
+[deploy/windows-verify.ps1](deploy/windows-verify.ps1) (real-machine data-plane check: adapter,
+VIP, route, pings, daemon log), [deploy/windows-server-setup.ps1](deploy/windows-server-setup.ps1)
+(one-shot **Windows server** install: server.toml + init-cluster + SCM service + firewall + start)
+and [deploy/winserver_assert.ps1](deploy/winserver_assert.ps1) / [deploy/winserver_assert.sh](deploy/winserver_assert.sh)
+(the G3–G6 live-test harness pair of [docs/manual/windows-server-test.md](docs/manual/windows-server-test.md);
+`deploy/winserver-elevated.ps1` runs the whole set in one elevated session, and
+`deploy/winserver-rehearsal.ps1` exercises the harness scripts' privileged code paths
+non-elevated against mocked SCM/firewall/event-log surfaces — it validates the scripts, not the server).
+Linux amd64 release binaries are built by
+`docker buildx build -f deploy/multinode/Dockerfile.buildbin --output type=local,dest=<dir> .`.
+
 ## CLI quick reference
 
 `flock-server [--config <server.toml>] [<subcommand>]`
@@ -126,6 +172,9 @@ generates the root key and each node's enrollment bundle; `enroll` / `cluster-bo
 | `device-add --user U --device-x B64 --device-ed B64` | Register a device directly (TOFU preset) |
 | `revoke --device HEX64` | Revoke a device (advances revocation_epoch + kills sessions) |
 | `web-admin-add <username>` | Web UI first-admin bootstrap (password twice from stdin; native OPAQUE registration) |
+| `install [--config <server.toml>]` | **Windows**: install the SCM service `flock-server` (LocalSystem, auto-start, failure-recovery restarts; administrator) |
+| `uninstall` | **Windows**: stop + delete the service definition (idempotent) |
+| `service` | Run through the SCM dispatcher when started by the service manager; elsewhere falls back to the foreground run (debug form; Unix deployments use the systemd unit) |
 
 `flock-client [--config <client.toml>] [<subcommand>]`
 

@@ -1,29 +1,29 @@
 # M5 e2e measured results (docs/design.md §6.3 A1–A16)
 
-- Executed: from 2026-11-07 02:55:23; host = Windows + Docker Desktop 29.8.2 (WSL2); script deploy/e2e_assert.sh
-- Topology: deploy/e2e.yml —— three isolated networks (flockpub 172.28.0.0/24 / srvmesh 172.29.0.0/24 / link-a·b one /29 each); frps-a/b = stock frp 0.71.1 + frpc-a/b sidecars; server-a/b/c = 3 voters (Frp/Frp/Direct mix, srvmesh server-server profile interconnect); client-1/2/3 pinned to frps-a:23000 / frps-b:23001 / 172.28.0.22:9443
-- VIPs: server a/b/c = 100.64.0.1/100.64.0.2/100.64.0.3; client 1/2/3 = 100.64.0.11/100.64.0.17/100.64.0.13 (Raft-assigned, starting at .11)
+- Executed: from 2026-12-22 04:33:27; host = Windows + Docker Desktop 29.8.2 (WSL2); script deploy/e2e_assert.sh
+- Topology: deploy/e2e.yml —— three isolated networks (flockpub 172.28.0.0/24 / srvmesh 172.29.0.0/24 / link-a·b one /29 each);frps-a/b = stock frp 0.71.1 + frpc-a/b sidecars; server-a/b/c = 3 voters (Frp/Frp/Direct mix, srvmesh server-server profile interconnect); client-1/2/3 pinned to frps-a:23000 / frps-b:23001 / 172.28.0.22:9443
+- VIPs: server a/b/c = 100.64.0.1/100.64.0.2/100.64.0.3; client 1/2/3 = 100.64.0.11/100.64.0.19/100.64.0.13 (Raft-assigned, starting at .11)
 
 | Result | Assertion | Notes |
 |---|---|---|
-| PASS|A1|Full 256-byte set + 1MiB random round-tripped via frps-a:23100 and frps-b:23101 echo, sha256 identical |
-| PASS|A2|Same-server ping 100.64.0.1 and cross-server mutual pings (c1↔c2) all 3/3 0% loss |
+| PASS|A1|full 256-byte set + 1MiB random round-tripped via frps-a:23100 and frps-b:23101 echo, sha256 identical |
+| PASS|A2|same-server ping 100.64.0.1 and cross-server mutual pings (c1↔c2) all 3/3 0% loss |
 | PASS|A3|tun0 mtu=1280; -s 1252 -M do passes (1252+28=1280) |
-| PASS|A4|iperf3 sender = 577 Mbits/sec (≥ 100) |
-| PASS|A5|Switched to frps-b:23001 in 6s (fresh handshake), ping 100.64.0.2 recovered, VIP unchanged (100.64.0.11), no I0 (no TOFU log on server-b) |
-| PASS|A6|≤5s (measured within 1s): server-b session killed (apply callback), epoch advanced (server-b view 2→3), new handshakes rejected (no new connection in the 15s observation window) |
-| PASS|A7-A2|After stopping a, same-server (c1→B, c3→C) and cross-server (c2↔c3 via B→C FRWD) all 0 loss |
-| PASS|A7-A6|≤5s (measured within 1s): server-b session killed (apply callback), epoch advanced (server-c view 3→4), new handshakes rejected (no new connection in the 15s observation window) |
-| PASS|A7|Re-election in 0s (≤15s, leader=node2); A2/A6 re-runs passed; server-a recovered and rejoined the cluster; client-1 back on the pinned endpoint |
+| PASS|A4|iperf3 sender = 561 Mbits/sec (≥ 100) |
+| PASS|A5|switched to frps-b:23001 in 5s (fresh handshake), ping 100.64.0.2 recovered, VIP unchanged (100.64.0.11), no I0 (no TOFU log on server-b) |
+| PASS|A6|≤5s (measured within 2s): server-b session killed (apply callback), epoch advanced (server-b view 4→5), new handshakes rejected (no new connection in the 15s observation window) |
+| PASS|A7-A2|after stopping a, same-server (c1→B, c3→C) and cross-server (c2↔c3 via B→C FRWD) all 0 loss |
+| PASS|A7-A6|≤5s (measured within 1s): server-b session killed (apply callback), epoch advanced (server-c view 5→6), new handshakes rejected (no new connection in the 15s observation window) |
+| PASS|A7|re-election in 0s (≤15s, leader=node3); A2/A6 re-runs passed; server-a recovered and rejoined the cluster; client-1 back on the pinned endpoint |
 | PASS|A8|100 streams × 60s × 4KiB bidirectional without error (hundred_streams_sixty_seconds_sustained really executed ok) |
-| PASS|A9|Both sides detected dead-link in 25s and entered reconnect; after network recovery + re-pin, ping recovered (≤30s budget) |
-| PASS|A10|300s under load, rekey 3 times (≥2); minimum per-second interval 290.29 Mbps (no >1s plateau) |
-| PASS|A11|Relay byte volume zeros=4752000B ≈ random=4751000B (difference <5% ⇒ compression not enabled); compress unit tests (default off / non-expansion fallback) all green |
-| PASS|A12|Replay reject + count (replayed_record_rejected_and_counted), forgery ≤N keeps link + 100 breaks it (both forge cases) re-run with real execution, passed |
+| PASS|A9|both sides detected dead-link in 26s and entered reconnect; after network recovery + re-pin, ping recovered (≤30s budget) |
+| PASS|A10|300s under load, rekey 3 times (≥2); minimum per-second interval 503.32 Mbps (no >1s plateau) |
+| PASS|A11|relay byte volume zeros=4751000B ≈ random=4749000B (difference <5% ⇒ compression not enabled); compress unit tests (default off / non-expansion fallback) all green |
+| PASS|A12|replay reject + count (replayed_record_rejected_and_counted), forgery ≤N keeps link + 100 breaks it (both forge cases) re-run with real execution, passed |
 | PASS|A13|172.28.0.20/.21:9443 both unreachable (the two Frp-form servers are not on flockpub —— topology validity) |
 | PASS|A14|FRWD count 0→4; after the srvmesh cut cross-ping dead / same-server works, recovered after reconnect; forged src violations +20 and client-2 received nothing (capture-plane control valid) |
-| PASS|A15|After migration 1s (≤35s) client-1→client-2 ping recovered; locate redirect count unchanged (lease event push ≤1s took effect before the stale window; the redirect path is covered by the flock-sync forward unit tests) |
-| PASS|A16|Direct session (no I0, endpoint 172.28.0.22:9443); ping 100.64.0.3 and c1/c2↔c3 mutual pings 0 loss (Direct↔Frp cross-server isomorphic); server-c has no frp process, no sidecar |
+| PASS|A15|after migration 2s (≤35s) client-1→client-2 ping recovered; locate redirect count unchanged (lease event push ≤1s took effect before the stale window; the redirect path is covered by the flock-sync forward unit tests) |
+| PASS|A16|direct session (no I0, endpoint 172.28.0.22:9443); ping 100.64.0.3 and c1/c2↔c3 mutual pings 0 loss (Direct↔Frp cross-server isomorphic); server-c has no frp process, no sidecar |
 
 PASS=18 FAIL=0
 

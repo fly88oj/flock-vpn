@@ -1,0 +1,78 @@
+# server.example.toml - single-server real-machine deployment (Direct mode, no
+# [sync] section = single-server form). Copy to /etc/flock/server.toml and set
+# advertise_endpoint. The multi-primary form is documented in
+# docs/manual/multinode-test.md (template: deploy/multinode/server-2w-direct-mp.toml).
+
+state_dir = "/var/lib/flock"
+# Windows: state_dir = "C:/ProgramData/FlockVPN/server/state"
+
+# Where the clients connect (open this TCP port in the host firewall).
+bind = "0.0.0.0:9443"
+
+# Loopback-only management entry (device-add / invite / ...). Must stay loopback:
+# the server refuses to start otherwise.
+admin_bind = "127.0.0.1:9444"
+
+# The address the clients dial (IP or DNS name + port). It is shipped inside every
+# invite, so it must be reachable from every client machine.
+advertise_endpoint = "192.168.31.50:9443"
+extra_endpoints = []
+dir_version = 1
+ticket_ttl_secs = 60
+
+# Data plane: the server is itself a peer of the virtual network.
+tun_name = "tun0"
+vip = "100.64.0.1"
+
+# Windows note (docs/manual/windows-server-test.md; design §7-M9): the server
+# data plane assembles on Windows in Direct mode — the official signed
+# wintun.dll must sit next to flock-server.exe and the service/adapter need an
+# administrator (deploy/windows-server-setup.ps1 does the one-shot install).
+# tun_name "tun0" works on Windows too, but a space-free friendly name such as
+# "Flock VPN" reads better in Get-NetAdapter. The frp listener mode is not
+# verified on Windows.
+#
+# Device<->device traffic is kernel forwarding through the server's tun (a
+# packet for the server's own VIP is delivered locally). Linux: the host needs
+# net.ipv4.ip_forward=1 - deploy/systemd/flock-server.service sets it in
+# ExecStartPre; the server only warns when it is 0 (without it device<->server
+# works while device<->device loses 100%). Windows: the server enables
+# forwarding on its own adapter itself.
+#
+# Windows: traffic forwarded back out of the same adapter makes the stack
+# send ICMP redirects, so client<->client pings read "+N errors" although the
+# data path is fine. deploy/windows-server-setup.ps1 blocks the outbound
+# redirects with the firewall rule "Flock VPN (no ICMP redirect)" - add it by
+# hand if you install without that script:
+#   New-NetFirewallRule -DisplayName "Flock VPN (no ICMP redirect)" -Direction Outbound -Protocol ICMPv4 -IcmpType 5 -Action Block
+#
+# Behind an frp relay (no public IP): switch to the Frp listener - the server
+# supervises frpc itself with your frpc config embedded verbatim (stock frpc
+# TOML, pinned v0.71.1):
+#
+#   mode = "frp"
+#   bind = "127.0.0.1:50000"                       # what the proxy's localPort points at
+#   advertise_endpoint = "<frps host>:<remotePort>" # what the clients dial
+#   [frp]
+#   frpc_bin = "/usr/local/bin/frpc"
+#   original_toml = """
+#   serverAddr = "<frps host>"
+#   serverPort = 7000
+#   user = "..."
+#   [auth]
+#   method = "token"
+#   token = "..."
+#   [[proxies]]
+#   name = "flock"
+#   type = "tcp"
+#   localIP = "127.0.0.1"
+#   localPort = 50000
+#   remotePort = 50000
+#   """
+# (the token is a credential: keep server.toml root-only, never commit it)
+
+# Web UI: http://127.0.0.1:9800 on the server itself, http://100.64.0.1:9800 from any
+# VPN member. First admin account: `flock-server --config /etc/flock/server.toml web-admin-add <name>`.
+[webui]
+enabled = true
+port = 9800

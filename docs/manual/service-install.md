@@ -44,6 +44,15 @@ flock-client status                                                 # one-shot S
 | Event log | source `flock-client` registered into the Application log (HKLM, with install); service start/stop/errors land in the event log; no message DLL ⇒ messages appear as insertion strings (a template DLL is a later polish item) |
 | Tray autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `flock-client-tray` = `"<exe>" tray` (exe quoted — safe for paths with spaces; **no elevation needed**) |
 | Control IPC | named pipe `\\.\pipe\flock-client-control`, explicit DACL: SYSTEM + Administrators + the interactive-users group (IU); token file `%ProgramData%\flock\control-token` (ACL: Users read) |
+| Network configuration | `wintun.dll` must sit next to `flock-client.exe` (tun-rs loads it by file name; take the official signed 0.14.1 amd64 build — see `docs/manual/windows-smoke.md` §1.1 for the URL/sha256). The daemon (running as LocalSystem) creates the adapter and applies the route plan itself through the IP Helper API: the VIP as a /32 unicast address + `100.64.0.0/16` as an on-link route (metric 5) on the adapter; both vanish with the adapter at teardown and are re-applied on every start. No `netsh`/`route` step is needed — a failure names the manual equivalents in the error message |
+
+**Inbound traffic over the VPN (ping, RDP, SMB …)**: Windows Firewall blocks unsolicited inbound
+traffic on a newly created (unidentified/Public) network. To let the other VPN members reach this
+machine, allow traffic from the VPN range once (administrator):
+
+```powershell
+New-NetFirewallRule -DisplayName "Flock VPN (VPN peers)" -Direction Inbound -RemoteAddress 100.64.0.0/16 -Action Allow
+```
 
 **Elevation**: service install/uninstall needs an administrator (opening the SCM with
 CREATE_SERVICE/DELETE rights). Running `install`/`uninstall --service` in a non-elevated session
@@ -61,10 +70,52 @@ item)**:
 4. [ ] The Event Viewer's Application log shows start/stop events from source `flock-client`;
 5. [ ] With the service running, `flock-client uninstall`: first an SCM Stop (graceful), then
    delete the definition.
+6. [ ] Data plane on the real adapter: with an onboarded state directory (invite ingested + `vip`
+   file + `login` done), `flock-client --config <client.toml> --smoke` prints
+   `route: 100.64.0.0/16 -> <tun_name>`; while the service runs, `route print 100.64.*` shows
+   the on-link route on the Flock adapter, `Get-NetIPAddress -InterfaceAlias <tun_name>` shows
+   the VIP, and `ping <server VIP>` succeeds; after `flock-client uninstall`, `route print` no
+   longer lists the route (it belongs to the adapter).
 
 **Running directly in a terminal**: `flock-client service` outside an SCM context (terminal/
 container) automatically falls back to the foreground daemon (logs straight to stderr) — the debug
 form, synonymous with the Unix `service` subcommand.
+
+## 2.1 Windows server (`flock-server install` / `uninstall` / `service`; design §7-M9)
+
+The server mirrors the client's SCM integration (same state machine, recovery policy and
+event-log pattern; a server-local implementation — `app/flock-server/src/service.rs` /
+`install.rs` / `winhost.rs` — with the client's `service.rs`/`install.rs` as the pattern
+precedent). The server data plane assembles on Windows in Direct mode (the §2.3 route arm:
+VIP/32 + `100.64.0.0/16` on-link, owned by the wintun adapter); the **frp listener mode is not
+verified on Windows** (it compiles; selecting it logs, once at assembly:
+`flock-server: frp listener mode is not verified on Windows (Direct mode is the
+supported Windows form, §7-M9)`).
+
+| Item | Content |
+|---|---|
+| Service name | `flock-server` ("Flock VPN Server"; LocalSystem, OWN_PROCESS, SERVICE_AUTO_START) |
+| Command line | `<exe> service --config <abs>` (exe = the binary path at install time) |
+| Failure recovery | restart on the 1st/2nd failure (5s delay), no action from the 3rd on; the counter resets after 24h |
+| Event log | source `flock-server` registered into the Application log (HKLM, with install); start/stop/fatal errors land **with the error text** — `sc query` showing "stopped" is diagnosable from the latest event |
+| Service log | under the SCM, stdout+stderr are redirected (append) to `<state_dir>/flock-server.log` — the same lines a foreground run prints to the console; the log is **append-only without rotation** — monitor and archive/rotate it externally |
+| State hardening | on every path that writes the state store directly — startup/`run`/`service`, `init-cluster`, `enroll`, and the not-running fallbacks of `invite` / `web-admin-add` — the state directory's DACL is restricted to SYSTEM + Administrators + owner (protected DACL, OICI propagation to the files); a missing directory is created with the hardened DACL atomically (creator = owner, no inheritance window) and the directory **owner** is verified (SYSTEM / Builtin Administrators / the current user — a squatter-owned pre-created directory is refused, it would receive Full Control through the `OW` ACE). An ACL/owner that cannot be verified **refuses the start**; the loopback-admin paths (`stats`, running-server `invite`, …) skip hardening so a non-elevated local admin can operate a running service. Run `init-cluster` **elevated** (or run the server in the foreground as the same user): the current user is one of the trusted owners, so a state directory owned by a different account makes the service refuse to start by design. A path that exists as a file or a link (symlink/junction) is refused as well |
+| Graceful stop | SCM Stop ⇒ STOP_PENDING reported first (30s wait hint, checkpoint bumped) → accept loop stops → tun handle taken out of the router (adapter + routes vanish with it) → exit 0; a graceful stop is not revived (recovery hooks failure exits only). Startup: the StartPending wait hint is honest per form — 30s single-server, `sync::STARTUP_WAIT_UPPER_BOUND + 60s` raft (the enroll/cluster-readiness waits are shutdown-aware; SCM Stop during startup exits 0). The service reports **RUNNING once its runtime exists, before the assembly completes** (store open, adapter, listeners — and, in the raft form, the enroll/cluster waits): `Start-Service`/`sc start` therefore return promptly in both forms and a slow raft startup cannot trip the SCM start timeout; readiness is the data plane's, not the service state's (`flock-server: dataplane up` in the service log; the adapter + VIP + route). A fatal assembly error ends as Stopped with a non-zero exit code (what the recovery policy acts on), recorded in the Event Log with the error text |
+| Signals | the foreground form: Ctrl-C / Ctrl-Break shut down gracefully (SIGTERM/SIGINT on Unix); Linux keeps the systemd unit `deploy/systemd/flock-server.service` (restart on-failure semantics unchanged) |
+| Requirements | `wintun.dll` next to `flock-server.exe` (official signed 0.14.1 amd64); administrator for install/uninstall and for the adapter. **IPv4 forwarding on the tun adapter** is the device↔device relay prerequisite (the kernel forwards between devices through the server's tun; Windows disables forwarding per interface by default): the server enables it on its own interface at data-plane-up — non-fatal when that fails, logged as a WARNING that names the manual equivalent (`netsh interface ipv4 set interface name="Flock VPN" forwarding=enabled`); without it device↔server works while device↔device loses 100%. **Outbound ICMP redirects blocked**: forwarding back out of the same adapter makes the Windows stack send an ICMP redirect for every client↔client flow, which turns each client↔client `ping` into `+N errors`; the setup script adds the firewall rule `Flock VPN (no ICMP redirect)` for it (outbound block, ICMPv4 type 5, host-wide — removed with the other install rules). Manual equivalent: `New-NetFirewallRule -DisplayName "Flock VPN (no ICMP redirect)" -Direction Outbound -Protocol ICMPv4 -IcmpType 5 -Action Block` |
+
+One-shot install: [deploy/windows-server-setup.ps1](../../deploy/windows-server-setup.ps1)
+(server.toml + init-cluster + install + firewall rules + start; self-elevating, `-NoElevate`
+test hook). The live-test record and acceptance evidence: docs/manual/windows-server-test.md.
+
+**Non-elevated behavior**: `install`/`uninstall` get the SCM open error spelled out
+(administrator required; the denial lands on the service open — `Access is denied` is
+translated into the elevation instruction). A stop/delete race is handled: uninstall
+and reinstall wait (≤30s) for the previous instance to reach STOPPED before deleting,
+and a `create_service` 1072 (marked-for-delete) reads "previous instance still
+stopping — retry in a few seconds" instead of a misleading "administrator required"; a foreground `run`/`service` degrades to control-flow-only with
+`flock-server: tun open failed (control-flow-only mode): … - creating the wintun adapter
+requires an administrator …` (or the `wintun.dll` hint when the DLL is missing).
 
 ## 3. Linux (systemd)
 
@@ -89,6 +140,14 @@ numeric gid are resolved; failure warns without blocking).
 containers have no systemd ⇒ the install command returns the error as-is (unit rendering is
 already covered by unit tests; the host can run `flock-client service` to verify the daemon
 behavior itself).
+
+**Linux server**: there is no installer subcommand — deploy with the sample unit
+`deploy/systemd/flock-server.service` (`init-cluster` before the first start, see the unit
+header). Device↔device traffic is **kernel forwarding** through the server's tun: the host needs
+`net.ipv4.ip_forward=1`, which the unit's `ExecStartPre` sets (containers and LXD guests have it
+on already). The server does not change the host setting itself; when it finds `0` it logs
+`WARNING net.ipv4.ip_forward=0 - device-to-device traffic will NOT be relayed` — the symptom is
+100% loss between devices while device↔server works.
 
 ### 3.1 Linux live test (systemd container: S1–S6 all PASS, 2026-11-07)
 
@@ -223,6 +282,9 @@ token `Shutdown` ⇒ the daemon exits + the tray shows "service not running" and
 | tray platform-backend compile surface | Windows host compile + clippy all green; the Linux container tiers (--features tray incl. ksni / --no-default-features) check + clippy all green; macOS **not verified** (no device; the aarch64-apple-darwin toolchain download was too slow for compile-level verification; the API checked against crate sources, §7 checklist) |
 | Windows HKCU Run register/unregister round trip | unit tests pass (host, non-elevated) |
 | Windows SCM service install/uninstall/autostart/recovery policy | **compile-level verification**; real machines need an administrator → the §2 checklist |
+| Windows server SCM service (`flock-server install`, §2.1) | install/uninstall/ACL/log-redirect helpers unit-tested on the host without elevation (temp-dir DACL read-back, append-open, service-log layout); SCM install + start/stop/restart/uninstall **live evidence measured** (elevated runs 1–4, 2026-12-22/23; run 4 `ALL GREEN` with the single-server mesh and the dual Raft phase) → docs/manual/windows-server-test.md (G3–G6) |
+| Windows route plan (`route.rs` `win32`: VIP/32 + pool on-link route through the IP Helper API) | unit tests pass on the host without elevation (MIB rows carry the plan; an unknown adapter alias fails at the lookup through the real `ConvertInterfaceAliasToLuid` call); the **live** adapter + address + route path needs an administrator → measured by the elevated harness's client phase (Windows client against the `m2-direct` server: adapter, VIP, route, pings — PASS in runs 1–4); the §2 checklist item 6 remains for a by-hand confirmation |
+| Windows host onboarding control plane (the native `flock-client.exe` against a real server) | **live test passes** on the host without elevation (2026-12-22, release build vs the `deploy/m2-direct.yml` server on 127.0.0.1:9443): `gen-keys` → `device-add` (VIP 100.64.0.2…) → `invite` ingest (`endpoints=2`, the directory default) → `login` sets the account password (`login ok`, hostname registered), wrong password rejected (exit 2); `deploy/windows-join.ps1` driven non-interactively end to end (fresh account: onboard → idempotent re-run → wrong-password exit 2); a non-elevated daemon start fails exactly at adapter creation (`os error 5`) before the route step |
 | Windows event-log reporting | code path compile-level + events still land in the log when the source is unregistered; real-machine confirmation → the §2 checklist |
 | Linux systemd unit rendering | unit tests pass (host); **systemd container live test passes** (2026-11-07, `deploy/systemd_assert.sh` S1–S6: install/enable/daemon-reload/boot autostart/VPN connectivity/IPC status/headless/Shutdown without revival → §3.1) |
 | Unix socket server/permissions | unit tests pass (the Linux container tier with the linux compile surface; this host is Windows — socket unit tests run on a Unix host) |
