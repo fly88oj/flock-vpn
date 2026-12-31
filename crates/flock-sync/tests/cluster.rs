@@ -340,13 +340,29 @@ async fn lease_conflict_newer_wins_old_side_evicted() {
     let _ = cluster.leader().await;
     let device = [0xab; 32];
 
-    // Node 1 publishes first (the device is connected to node 1).
+    // Node 1 publishes first (the device is connected to node 1). The view
+    // on node 2 follows by event push (≤1s) + anti-entropy backstop: wait for
+    // it instead of a fixed sleep, then assert what was observed in budget.
     cluster.nodes[0].publish_lease(&device).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut holder = 0;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        // None = the lease is not known there yet (the forward.rs convention).
+        holder = cluster.nodes[1]
+            .lease()
+            .observe(&device)
+            .map(|l| l.holder)
+            .unwrap_or(0);
+        if holder == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
-        cluster.nodes[1].lease().observe(&device).unwrap().holder,
+        holder,
         1,
-        "the lease propagated to node 2"
+        "the lease propagated to node 2 (≤3s; took {:?})",
+        t0.elapsed()
     );
 
     // Node 2 publishes a newer lease for the same device ⇒ newest wins +
@@ -370,13 +386,27 @@ async fn lease_conflict_newer_wins_old_side_evicted() {
         "eviction callback ≤3s (actual {:?})",
         t0.elapsed()
     );
-    // Newest wins: observe on every node consistently points to node 2.
+    // Newest wins: every node's view converges on node 2. Each node receives
+    // its own push, so the old side's eviction having fired says nothing
+    // about the third node yet - an immediate read here raced that push
+    // (measured 1 failure in 6 runs on a loaded host, node 3 still on 1).
+    // Wait for each node, then assert what was observed in budget.
     for n in &cluster.nodes {
+        let mut holder = 0;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            holder = n.lease().observe(&device).map(|l| l.holder).unwrap_or(0);
+            if holder == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(
-            n.lease().observe(&device).unwrap().holder,
+            holder,
             2,
-            "newest wins (node {})",
-            n.id()
+            "newest wins (node {}, ≤3s; took {:?})",
+            n.id(),
+            t0.elapsed()
         );
     }
 }
