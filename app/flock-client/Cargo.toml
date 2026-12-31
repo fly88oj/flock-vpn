@@ -38,8 +38,9 @@ serde_json = "1"
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 tun-rs = { workspace = true }
 
-# Route configuration (§2.3: rtnetlink /16 pool pointing at the TUN +
-# rp_filter=1) is Linux only. ksni (§7-M6 phase two) = Linux tray: pure Rust
+# Route configuration (§2.3: Linux rtnetlink /16 pool pointing at the TUN +
+# rp_filter=1; Windows goes through the IP Helper API in the windows-sys
+# dependency below). ksni (§7-M6 phase two) = Linux tray: pure Rust
 # DBus StatusNotifierItem (zbus backend, tokio feature in the same domain as
 # the existing runtime) — no GTK/libappindicator system dependencies.
 # optional + pulled up only by the tray feature (headless
@@ -54,10 +55,13 @@ ksni = { version = "0.3", default-features = false, features = ["tokio"], option
 # Win32 message pump (GetMessageW/PostThreadMessageW/DispatchMessageW — tray
 # backend); Threading = GetCurrentThreadId; Globalization =
 # GetUserDefaultUILanguage (lang.rs `auto` UI-language detection — facade
-# declaration only). All facade-only (zero runtime dependencies), no GUI
-# library surface.
+# declaration only); Networking_WinSock + NetworkManagement_Ndis +
+# NetworkManagement_IpHelper = route.rs `win32` (the VIP/32 address row and
+# the pool on-link route through the IP Helper API — the same call shapes as
+# tun-rs's own address configuration). All facade-only (zero runtime
+# dependencies), no GUI library surface.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_EventLog", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Globalization"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_EventLog", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_IpHelper"] }
 # Service integration (§7-M6.3): SCM dispatcher + service install/recovery
 # policy (compile-level verification; real-machine installation is on the
 # manual checklist).

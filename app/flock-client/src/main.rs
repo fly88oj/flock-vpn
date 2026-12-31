@@ -24,11 +24,11 @@
 //!
 //! Interactive copy (usage, guidance, error prompts) is rendered through the
 //! [`flock_client::lang`] pack (`[general] language`, default auto-detect);
-//! operational diagnostic logs on stderr are English-only. Windows route
-//! injection and the wintun runtime path are pending M5 real-machine manual
-//! verification (§7-M3 checklist; the route module returns an explicit
-//! `Unsupported` with manual instructions). No macOS device ⇒ unverified
-//! (utun designed against the tun-rs platform matrix).
+//! operational diagnostic logs on stderr are English-only. The wintun runtime
+//! path (adapter creation, address, route — all needing an administrator) is
+//! on the real-machine checklist (§7-M3/§7-M6; `route.rs` carries the Windows
+//! IP Helper arm). No macOS device ⇒ unverified (utun designed against the
+//! tun-rs platform matrix).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -307,10 +307,11 @@ fn run_cli() -> Result<(), String> {
                         println!("tun: {} mtu={} vip={vip}", tun.name(), spec.mtu);
                         match route::apply(&RoutePlan::new(&cfg.tun_name, vip)).await {
                             Ok(()) => println!(
-                                "route: {}/{} -> {} (rp_filter=1)",
+                                "route: {}/{} -> {}{}",
                                 route::VIP_POOL.0,
                                 route::VIP_POOL.1,
-                                cfg.tun_name
+                                cfg.tun_name,
+                                route::RP_FILTER_NOTE
                             ),
                             Err(e) => eprintln!("route: {e}"),
                         }
@@ -344,10 +345,11 @@ fn run_cli() -> Result<(), String> {
                             .await
                             .map_err(|e| cli_err(ClientError::State(e.to_string())))?;
                         eprintln!(
-                            "flock-client: route {}/{} -> {} + rp_filter=1",
+                            "flock-client: route {}/{} -> {}{}",
                             route::VIP_POOL.0,
                             route::VIP_POOL.1,
-                            spec.name
+                            spec.name,
+                            route::RP_FILTER_NOTE
                         );
                         // Endpoint override (assertion pinning) wins; default
                         // = directory rotation.
