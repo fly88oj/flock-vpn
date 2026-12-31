@@ -232,3 +232,62 @@ Two within-design behaviors (recorded as-is, not defects):
   tcp comment "flock-mn-test"`, all three.
 - Windows Docker: all flock-* containers and flock-mn-* named volumes deleted
   (win-docker-cleanup.sh, down -v semantics); the `.tmp/flock-mn` runtime state deleted.
+
+## 5. Real public frp relay — Frp mode end to end (2026-12-31)
+
+The first run against a **real** frp service (a public ChmlFrp node) instead of the test
+`frps` containers. No machine of this mesh owns a public address: the server sits behind NAT
+and is reached only through the frp user port.
+
+Topology (all on the Windows Docker host, non-elevated):
+
+- **Server**: `flock/server` image (`Dockerfile.server`, multi-primary build in its
+  single-server form) with `mode = "frp"`: `bind = "127.0.0.1:50000"`,
+  `advertise_endpoint = "<frps host>:50000"`, and the provider's frpc TOML embedded verbatim
+  in `[frp] original_toml` — the server writes it to its run directory and supervises the
+  pinned stock `frpc` v0.71.1 itself (process `frpc -c …/frpc-run/embedded/frpc.toml`, child of
+  `flock-server`). The config carries the frp account token → kept outside the repository
+  (scratch compose project, git-ignored). The first pass ran on the 2026-12-22 image with the
+  compose sysctl backstop; after the fix below the image was rebuilt from the 2026-12-31 tree
+  (Linux container gates first: clippy 0, tests 193/0) and the same server state volume was
+  verified in three configurations (table below).
+- **Clients**: two `flock/client` containers, plus a **simulated remote host** — a clean
+  `debian:bookworm-slim` container (no test tooling) that was handed the same client tarball a
+  real machine gets (binary + `client.toml` + pre-provisioned device identity + README) and
+  driven by that README alone. Every client dials the public frp endpoint, i.e. goes out to
+  the relay and back into the server; none can reach the server directly.
+
+| Step | Result |
+|---|---|
+| tunnel up | TCP connect to the public endpoint accepted from the Windows host and from a container; each probe surfaced in the server log (`handshake rejected: session: io: early eof` = reached the local listener, no handshake). A plain **HTTP** GET to that port is different: the relay node's cloud side answers it itself with `302 → …/webblock.html` (HTTP interception for the hostname, not Flock — the probe never reaches the server), so a browser or `curl` against the endpoint proves nothing either way; use a bare TCP connect or the clients' `connected … login ok` lines |
+| onboarding through the relay | `gen-keys` → server `device-add` (VIP 100.64.0.2 / .3 / .4) → `invite` (TTL 7 d) → `invite ok … endpoints=1 (root key pinned + directory stored)` → `login ok` — for both container clients and the simulated host |
+| daemon attach | `dialing <frps host>:50000 (attempt 1)` → `connected <frps host>:50000 (server=34e42123…)` → `login ok`; `tun0` with the VIP/32, route `100.64.0.0/16 dev tun0` |
+| client → server VIP | 4–5/… **0% loss**, RTT ≈ 28–40 ms (the detour through the relay node) |
+| client ↔ client | 4/4 **0% loss both ways**, RTT ≈ 57–120 ms (two relay crossings) — after the `send_redirects` fix below; before it every fresh ping read `+N errors` |
+| iperf3 client ↔ client | 6–11 Mbit/s (5 s runs, both directions) — bounded by the relay plan, not by Flock |
+| peers roster | all four rows online (server + 3 devices, per-row latency 73–134 ms) |
+| Web UI over the VPN | `GET http://100.64.0.1:9800/` → **200** in 0.23 s from the simulated host |
+| relay survives a server restart | the server container recreated → both container clients re-attached by themselves (`server handshake ok … form=pinned-1rtt(I1)`, `login ok` again) — repeated three times while swapping the server image (re-attach within ~4–5 s of the new server listening) |
+| Web UI on the host loopback | the web UI binds `127.0.0.1:9800` + `100.64.0.1:9800` only (§7-M8.2 dual bind), so a published bridge port has no listener (`curl`: empty reply); a `socat` sidecar sharing the server's network namespace forwards the bridge address to the server's loopback → `http://127.0.0.1:19800/` **200** (41,901-byte page, `/static/styles.css` 32,236 bytes) |
+
+Finding of this run — **the Linux server sends ICMP redirects too** (`From 100.64.0.1 …
+Redirect Host(New nexthop: 100.64.0.3)` on a fresh client↔client ping; a client↔client `ping`
+then stops early with `+N errors`). The earlier "Linux does not" conclusion is corrected in
+docs/manual/windows-server-test.md §7.4 (D5, correction of 2026-12-31): the kernel's switch is
+`all || device`, so the server now clears `send_redirects` on `all` and on its tun at
+data-plane-up (`route::disable_send_redirects`), and every deploy compose file with a server
+carries `net.ipv4.conf.{all,default}.send_redirects=0` as the container backstop.
+
+The image rebuilt from that tree (server binary sha256 `3cbc2b32…`), same
+`server.toml` and state volume, client↔client ping 5–6 packets per direction:
+
+| Server container | `send_redirects` all / default / tun0 | WARNING at start | client ↔ client |
+|---|---|---|---|
+| `--privileged`, **no** compose sysctls (a real host as root) | **0 / not read / 0** — written by the server itself (`all` + `tun0`) | none | 5/5 + 5/5, **0% loss**, no redirect line, avg RTT 107 / 128 ms |
+| `NET_ADMIN` + `/dev/net/tun` only, no sysctls (the product's own warning path) | 1 / 1 / 1 (`/proc/sys` read-only) | exactly one: `WARNING route: sysctl: cannot write 0 to /proc/sys/net/ipv4/conf/all/send_redirects (manual equivalent, root: sysctl -w …; unprivileged containers: compose sysctls …)` | replies all arrive but `Redirect Host` + `+3 errors` (3 of 6 sent) / `+2 errors` (4 of 6 sent) |
+| the compose service (new image + backstop sysctls) — final running state | 0 / 0 / 0 | none | 6/6 + 6/6, **0% loss**, no redirect line, avg RTT 109 / 101 ms; Web UI over the VPN 200 |
+
+Not covered here: a Windows-native server in Frp mode (unverified on Windows by design, §7-M9);
+the systemd install of the simulated host (no systemd in a plain container — S1–S6 above cover
+the unit); multi-primary through a public relay (the two-server frp scenario of §2 ran on a
+self-hosted `frps` on the LAN).

@@ -605,11 +605,16 @@ Responsibility chain: **access → authentication → registry → session → f
   packet back out the interface it arrived on sends an ICMP redirect — for this relay the
   "better route" it advertises is the same tunnel, so the message is pure noise, and `ping`
   counts each one as an error and stops early: client↔client pings read `+N errors` while
-  the data path is fine (measured on Windows with iperf3 at 107 Mbit/s alongside). **Windows**
-  has no send-side switch (`EnableICMPRedirect` only governs the redirects it honours), so the
-  installer blocks the outbound redirects with a firewall rule — `Flock VPN (no ICMP
-  redirect)`, created by `deploy/windows-server-setup.ps1`, removed with the other install
-  rules.
+  the data path is fine (measured on Windows with iperf3 at 107 Mbit/s alongside, and later
+  on Linux too — the Linux stack rate-limits its redirects, which is why the Linux test logs
+  had shown none). **Windows** has no send-side switch (`EnableICMPRedirect` only governs the
+  redirects it honours), so the installer blocks the outbound redirects with a firewall rule
+  — `Flock VPN (no ICMP redirect)`, created by `deploy/windows-server-setup.ps1`, removed
+  with the other install rules. **Linux** switches per namespace through `send_redirects`;
+  the kernel's condition is `all OR device` (`IN_DEV_TX_REDIRECTS`), so the server clears
+  both at data-plane-up (`route::disable_send_redirects`; clearing the tun alone was
+  measured to change nothing) — non-fatal when `/proc/sys` is read-only, with the compose
+  `sysctls` of the deployment files as the container backstop.
 - TCP-over-TCP mitigation: per-inner-stream rate limiting and queue management (avoiding
   amplification contention across multiple inner streams; the weak-network collapse mechanism is in
   vpn-mesh §3.2); P2P direct connections go on the long-term roadmap (self-hosted node xtcp); not

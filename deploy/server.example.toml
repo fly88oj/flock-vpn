@@ -45,6 +45,10 @@ vip = "100.64.0.1"
 # redirects with the firewall rule "Flock VPN (no ICMP redirect)" - add it by
 # hand if you install without that script:
 #   New-NetFirewallRule -DisplayName "Flock VPN (no ICMP redirect)" -Direction Outbound -Protocol ICMPv4 -IcmpType 5 -Action Block
+# Linux sends the redirects too; the server clears send_redirects (all + tun)
+# itself at start - as root on a real host. In an unprivileged container
+# /proc/sys is read-only: give the server service the compose sysctls
+#   net.ipv4.conf.all.send_redirects=0  and  net.ipv4.conf.default.send_redirects=0
 #
 # Behind an frp relay (no public IP): switch to the Frp listener - the server
 # supervises frpc itself with your frpc config embedded verbatim (stock frpc

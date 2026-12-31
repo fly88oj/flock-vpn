@@ -449,8 +449,9 @@ only ICMP probes misreport: `ping` counts every ICMP error it receives for a pro
 error and stops once received + errors reaches `-c`.
 
 Root cause: forwarding a packet back out the interface it arrived on is what a router tells
-the sender about (ICMP redirect). Linux does not send them here. Windows sends them, and it
-offers **no send-side switch**:
+the sender about (ICMP redirect). ~~Linux does not send them here~~ — **that claim, first
+written here from "0 `+N errors` in the saved Linux e2e/m7 logs", was wrong** (correction of
+2026-12-31 below). Windows sends them, and it offers **no send-side switch**:
 `EnableICMPRedirect` / `netsh interface
 ipv4 set global icmpredirects` / `Set-NetIPv4Protocol -IcmpRedirects` only decide whether
 Windows *honours* received redirects ("whether to update the path cache in response to ICMP
@@ -484,6 +485,29 @@ the only change since run 3 being that rule, so the firewall block does cover th
 redirects. A user-space relay in the server for device↔device traffic would remove the
 forwarding prerequisite and this rule on every OS; that remains a possible design
 simplification, not a needed fix.
+
+**Correction of 2026-12-31 — Linux sends the redirects too.** The "Linux does not" claim
+above rested on the absence of `+N errors` in the saved Linux pings, which was evidence about
+those pings only: the Linux stack rate-limits its redirects (about one per flow per
+interval), and in the e2e/m7 runs the measured pings were never a flow's first packets.
+Measured on a Linux server (Frp mode in a container, two Linux container clients, a real
+public frp relay in between): every fresh c1→c2 `ping` read
+`From 100.64.0.1 icmp_seq=2 Redirect Host(New nexthop: 100.64.0.3)`. Controlled experiment on
+that server: `net.ipv4.conf.tun0.send_redirects=0` alone — the redirects did not change;
+`net.ipv4.conf.all.send_redirects=0` as well (the new tun inheriting `default=0`) — 3/3,
+0% loss, no redirect line, both directions. That is the kernel's rule: `IN_DEV_TX_REDIRECTS`
+is `IN_DEV_ORCONF(..., SEND_REDIRECTS)` = `all || device`
+(include/linux/inetdevice.h). Fix: the Linux data plane clears `send_redirects` on `all` and
+on the tun at data-plane-up (`route::disable_send_redirects`, non-fatal — `/proc/sys` is
+read-only in unprivileged containers, where the `sysctls` of every deploy compose file with a
+server backstop it). `all` is namespace-wide, so a Linux host running the server stops
+sending redirects for its other interfaces too — the same trade-off as the Windows rule.
+Verified the same day with the image rebuilt from that tree (table in
+docs/manual/multinode-test.md §5): a privileged container without any compose sysctl — `all`
+and `tun0` read 0, written by the server, no warning, client↔client 5/5 + 5/5 with no redirect
+line; an unprivileged container without the backstop — exactly that warning, and `Redirect
+Host` + `+N errors` on every fresh client↔client ping; the compose service with the backstop —
+0/0/0 and 6/6 + 6/6.
 
 ### 7.5 The one command for the user (elevated one-shot)
 

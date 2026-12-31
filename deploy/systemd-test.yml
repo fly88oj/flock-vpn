@@ -38,6 +38,8 @@ services:
     sysctls:
       net.ipv4.conf.all.rp_filter: "1"
       net.ipv4.conf.default.rp_filter: "1"
+      net.ipv4.conf.all.send_redirects: "0"
+      net.ipv4.conf.default.send_redirects: "0"
     volumes:
       - server-state:/var/lib/flock
       - ./server-systemd-test.toml:/etc/flock/server.toml:ro

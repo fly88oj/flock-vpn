@@ -136,8 +136,10 @@ the administrator context for the daemon (the installed service runs as LocalSys
 root for tun + routes — and, on a **server** host, `net.ipv4.ip_forward=1` (device↔device traffic
 is kernel forwarding through the server's tun; the sample unit sets it, the server warns when it
 is off — a Windows server enables forwarding on its own adapter by itself, and its installer
-blocks the outbound ICMP redirects the stack would otherwise send for that relayed traffic);
-service/elevation/firewall details are in [docs/manual/service-install.md](docs/manual/service-install.md).
+blocks the outbound ICMP redirects the stack would otherwise send for that relayed traffic;
+a Linux server clears `send_redirects` itself — in an unprivileged container through the
+compose `sysctls`); service/elevation/firewall
+details are in [docs/manual/service-install.md](docs/manual/service-install.md).
 
 Deployment assets: [deploy/server.example.toml](deploy/server.example.toml) +
 [deploy/client.example.toml](deploy/client.example.toml) (real-machine configs),

@@ -10,7 +10,8 @@
 //!
 //! Platform matrix (§2.3):
 //! - **Linux**: rtnetlink 0.23 (address + route) + writing 1 to
-//!   `/proc/sys/net/ipv4/conf/*/rp_filter`;
+//!   `/proc/sys/net/ipv4/conf/*/rp_filter`; the server additionally clears
+//!   `send_redirects` ([`disable_send_redirects`], §2.3 kernel forwarding);
 //! - **Windows**: IP Helper API (iphlpapi) — `CreateUnicastIpAddressEntry`
 //!   for the VIP/32 + `CreateIpForwardEntry2` for the pool as an on-link
 //!   route on the wintun interface (no netsh/route.exe subprocess; an API
@@ -69,6 +70,10 @@ pub enum RouteError {
     /// rtnetlink (Linux only).
     #[cfg(target_os = "linux")]
     Netlink(String),
+    /// `/proc/sys` write failure (Linux only; names the file and the manual
+    /// equivalent).
+    #[cfg(target_os = "linux")]
+    Sysctl(String),
     /// Windows IP Helper API failure (names the failing call + the manual
     /// equivalent).
     #[cfg(windows)]
@@ -84,6 +89,8 @@ impl fmt::Display for RouteError {
             RouteError::Io(e) => write!(f, "route: io: {e}"),
             #[cfg(target_os = "linux")]
             RouteError::Netlink(m) => write!(f, "route: netlink: {m}"),
+            #[cfg(target_os = "linux")]
+            RouteError::Sysctl(m) => write!(f, "route: sysctl: {m}"),
             #[cfg(windows)]
             RouteError::Win32(m) => write!(f, "route: win32: {m}"),
             RouteError::Unsupported(m) => write!(f, "route: unsupported: {m}"),
@@ -226,18 +233,62 @@ async fn apply_linux(plan: &RoutePlan) -> Result<(), RouteError> {
 
 #[cfg(target_os = "linux")]
 fn set_rp_filter(iface: &str) {
-    let path = format!("/proc/sys/net/ipv4/conf/{iface}/rp_filter");
-    match std::fs::read_to_string(&path) {
-        Ok(cur) if cur.trim() == "1" => {}
-        _ => {
-            if let Err(e) = std::fs::write(&path, b"1\n") {
-                eprintln!(
-                    "route: rp_filter write to {path} failed ({e}; /proc/sys is read-only in \
-                     unprivileged containers — deployment backstops with sysctls)"
-                );
-            }
+    if let Err(e) = write_devconf(iface, "rp_filter", "1") {
+        eprintln!(
+            "route: rp_filter write to /proc/sys/net/ipv4/conf/{iface}/rp_filter failed ({e}; \
+             /proc/sys is read-only in unprivileged containers — deployment backstops with \
+             sysctls)"
+        );
+    }
+}
+
+/// Write `value` to `/proc/sys/net/ipv4/conf/<iface>/<key>` unless the file
+/// already holds it. The `Err` is the write's (read-only `/proc/sys` in
+/// unprivileged containers, an interface that does not exist).
+#[cfg(target_os = "linux")]
+fn write_devconf(iface: &str, key: &str, value: &str) -> io::Result<()> {
+    let path = format!("/proc/sys/net/ipv4/conf/{iface}/{key}");
+    if let Ok(cur) = std::fs::read_to_string(&path) {
+        if cur.trim() == value {
+            return Ok(());
         }
     }
+    std::fs::write(&path, format!("{value}\n"))
+}
+
+/// Stop the kernel from sending ICMP redirects for traffic the **server**
+/// forwards back out of the TUN — the Linux counterpart of the Windows
+/// installer's firewall rule `Flock VPN (no ICMP redirect)`.
+///
+/// A router that forwards a packet out the interface it arrived on tells the
+/// sender so with an ICMP redirect. For this relay the "better route" it
+/// advertises is the same tunnel, so the message is pure noise — and `ping`
+/// counts each one as an error and stops early (measured on a Linux server: a
+/// client<->client `ping` read `+N errors` although every reply arrived; the
+/// Linux stack rate-limits them, which is why the earlier Linux test logs
+/// showed none). The kernel's switch is `IN_DEV_TX_REDIRECTS` = **all OR
+/// device** (`include/linux/inetdevice.h`), so clearing the tun alone
+/// changes nothing while `all` is 1 (measured) — both are cleared. `all` is
+/// namespace-wide: on a host this machine stops sending redirects for its
+/// other interfaces too while the server runs (the same trade-off as the
+/// host-wide Windows rule).
+///
+/// `/proc/sys` is read-only in unprivileged containers ⇒ the deployment
+/// backstops with namespaced sysctls there (compose `sysctls:
+/// net.ipv4.conf.{all,default}.send_redirects=0`).
+#[cfg(target_os = "linux")]
+pub fn disable_send_redirects(ifname: &str) -> Result<(), RouteError> {
+    for iface in ["all", ifname] {
+        if write_devconf(iface, "send_redirects", "0").is_err() {
+            return Err(RouteError::Sysctl(format!(
+                "cannot write 0 to /proc/sys/net/ipv4/conf/{iface}/send_redirects (manual \
+                 equivalent, root: sysctl -w net.ipv4.conf.{iface}.send_redirects=0; \
+                 unprivileged containers: compose sysctls \
+                 net.ipv4.conf.{{all,default}}.send_redirects=0)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================

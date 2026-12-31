@@ -619,6 +619,18 @@ async fn open_tun_with_route(tun_name: &str, vip: Ipv4Addr) -> Result<TunIo, ()>
                             "flock-server: WARNING net.ipv4.ip_forward=0 - device-to-device traffic will NOT be relayed (the tun relay is kernel forwarding); enable it: sysctl -w net.ipv4.ip_forward=1"
                         );
                     }
+                    // The same hairpin makes the kernel tell each sender about
+                    // a "better route" (an ICMP redirect — noise here, and
+                    // `ping` stops early on it). Linux's switch is per
+                    // namespace (`all` OR device); non-fatal: device<->server
+                    // traffic never sees a redirect, and deployments where
+                    // /proc/sys is read-only backstop with compose sysctls.
+                    #[cfg(target_os = "linux")]
+                    if let Err(e) = route::disable_send_redirects(&ifname) {
+                        eprintln!(
+                            "flock-server: WARNING {e} - the kernel will send ICMP redirects for client<->client traffic forwarded through {ifname} (a client<->client ping then reads \"+N errors\" although every reply arrives)"
+                        );
+                    }
                     Ok(tun)
                 }
                 Err(e) => {

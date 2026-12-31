@@ -41,6 +41,12 @@ x-e2e-server: &e2e-server
   sysctls:
     net.ipv4.conf.all.rp_filter: "1"
     net.ipv4.conf.default.rp_filter: "1"
+    # The server forwards client<->client traffic back out of its own tun; the
+    # kernel would send an ICMP redirect for it (a client<->client ping then
+    # reads "+N errors"). /proc/sys is read-only here, so this is the backstop
+    # for the server's own send_redirects write (all OR device in the kernel).
+    net.ipv4.conf.all.send_redirects: "0"
+    net.ipv4.conf.default.send_redirects: "0"
   volumes:
     - cluster-mat:/mat:ro              # init-cluster products (enroll inputs; root.seed stays on the ops side)
   restart: unless-stopped
